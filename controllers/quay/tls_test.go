@@ -133,6 +133,38 @@ func TestTranslateTLSProfile(t *testing.T) {
 	}
 }
 
+func TestTLSECDHCurves(t *testing.T) {
+	// The leading "?" makes OpenSSL skip a group the provider does not have
+	// (the RHEL FIPS provider has no X25519MLKEM768 or X25519) instead of
+	// refusing to load the whole list.
+	const want = "?X25519MLKEM768:?X25519:prime256v1"
+
+	for _, tt := range []struct {
+		name    string
+		profile *configv1.TLSSecurityProfile
+		want    string
+	}{
+		{name: "nil profile (default, treated as Intermediate)", profile: nil, want: want},
+		{name: "Old", profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileOldType}, want: want},
+		{name: "Intermediate", profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileIntermediateType}, want: want},
+		{name: "Modern", profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileModernType}, want: want},
+		{
+			name: "Custom is left alone",
+			profile: &configv1.TLSSecurityProfile{
+				Type:   configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{},
+			},
+			want: "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tlsECDHCurves(tt.profile); got != tt.want {
+				t.Errorf("tlsECDHCurves() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTlsVersionToProtocols(t *testing.T) {
 	for _, tt := range []struct {
 		version  configv1.TLSProtocolVersion
@@ -311,8 +343,8 @@ func TestCheckTLSSecurityProfile_WithAPIServer(t *testing.T) {
 	if qctx.SSLCiphersuites == "" {
 		t.Error("expected non-empty SSLCiphersuites for Modern profile")
 	}
-	if qctx.SSLECDHCurves != modernSSLECDHCurves {
-		t.Errorf("SSLECDHCurves = %q, want %q", qctx.SSLECDHCurves, modernSSLECDHCurves)
+	if want := "?X25519MLKEM768:?X25519:prime256v1"; qctx.SSLECDHCurves != want {
+		t.Errorf("SSLECDHCurves = %q, want %q", qctx.SSLECDHCurves, want)
 	}
 }
 
@@ -349,7 +381,7 @@ func TestCheckTLSSecurityProfile_NilProfile(t *testing.T) {
 	if qctx.SSLProtocols != "TLSv1.2 TLSv1.3" {
 		t.Errorf("SSLProtocols = %q, want %q", qctx.SSLProtocols, "TLSv1.2 TLSv1.3")
 	}
-	if qctx.SSLECDHCurves != "" {
-		t.Errorf("SSLECDHCurves should be empty for Intermediate profile, got %q", qctx.SSLECDHCurves)
+	if want := "?X25519MLKEM768:?X25519:prime256v1"; qctx.SSLECDHCurves != want {
+		t.Errorf("SSLECDHCurves = %q, want %q", qctx.SSLECDHCurves, want)
 	}
 }

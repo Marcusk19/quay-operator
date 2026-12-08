@@ -71,18 +71,28 @@ func (r *QuayRegistryReconciler) checkTLSSecurityProfile(
 	return nil
 }
 
+// defaultSSLECDHCurves is the supported-groups list (OpenSSL format) handed to
+// Quay's nginx as SSL_ECDH_CURVES. It prefers the hybrid post-quantum group.
+// The "?" prefix makes OpenSSL skip a group the provider does not offer instead
+// of failing to load the whole list; the RHEL FIPS provider has neither
+// X25519MLKEM768 nor X25519, so without the prefix nginx does not start there.
+// prime256v1 stays unprefixed as the group every provider has.
+const defaultSSLECDHCurves = "?X25519MLKEM768:?X25519:prime256v1"
+
+// tlsECDHCurves returns the SSL_ECDH_CURVES value for a cluster TLS profile.
+// Old, Intermediate, Modern and a nil profile (the OpenShift default, treated
+// as Intermediate) get the default list. A Custom profile gets "" and keeps
+// the nginx defaults.
+func tlsECDHCurves(profile *configv1.TLSSecurityProfile) string {
+	if profile != nil && profile.Type == configv1.TLSProfileCustomType {
+		return ""
+	}
+	return defaultSSLECDHCurves
+}
+
 // translateTLSProfile converts an OpenShift TLSSecurityProfile into
 // space-separated protocol versions (nginx format) and colon-separated cipher
 // names (OpenSSL format).
-const modernSSLECDHCurves = "X25519MLKEM768:X25519:prime256v1"
-
-func tlsECDHCurves(profile *configv1.TLSSecurityProfile) string {
-	if profile != nil && profile.Type == configv1.TLSProfileModernType {
-		return modernSSLECDHCurves
-	}
-	return ""
-}
-
 func translateTLSProfile(profile *configv1.TLSSecurityProfile) (protocols, ciphers, ciphersuites string) {
 	translate := func(spec *configv1.TLSProfileSpec) (string, string, string) {
 		tls12, tls13 := splitCiphers(spec.Ciphers)
