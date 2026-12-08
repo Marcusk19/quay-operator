@@ -13,25 +13,89 @@ import (
 )
 
 const (
-	certValidityYears = 10
+	// caValidityYears is how long a generated CA is valid. Five years limits how
+	// long a classical signature key stays trusted while giving the CA room to
+	// outlive several leaf renewals.
+	caValidityYears = 5
+	// serverValidityYears is how long a generated server certificate is valid.
+	serverValidityYears = 1
+	// certRenewBefore is the window before expiry in which the operator reissues
+	// the server certificate on reconcile. 30 days leaves time to recover from an
+	// operator outage or a failed rollout before the certificate really expires.
+	certRenewBefore = 30 * 24 * time.Hour
 )
+
+// postgresTLSMaterial is the PEM encoded CA and server certificate set for a
+// managed PostgreSQL service. The CA key is kept so the server certificate can be
+// renewed under the same CA: clients that already trust the CA keep working.
+type postgresTLSMaterial struct {
+	CACert     string
+	CAKey      string
+	ServerCert string
+	ServerKey  string
+}
+
+// ensurePostgresTLSCerts returns the stored certificates when they are still good
+// and reissues what is needed when they are not:
+//   - nothing stored or unparseable: new CA and server certificate;
+//   - CA unable to cover a fresh server certificate: new CA and server certificate;
+//   - server certificate inside the renewal window (or expired): new server
+//     certificate under the stored CA, or a new CA too when its key was never
+//     stored (secrets written by earlier operator versions).
+func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMaterial, now time.Time) (postgresTLSMaterial, error) {
+	caCert, err := parseCertPEM(current.CACert)
+	if err != nil {
+		return generatePostgresTLSCerts(serviceName, namespace, now)
+	}
+	serverCert, err := parseCertPEM(current.ServerCert)
+	if err != nil {
+		return generatePostgresTLSCerts(serviceName, namespace, now)
+	}
+	if _, err := parseECKeyPEM(current.ServerKey); err != nil {
+		return generatePostgresTLSCerts(serviceName, namespace, now)
+	}
+
+	// The CA must outlive a server certificate issued now plus the renewal window.
+	if now.AddDate(serverValidityYears, 0, 0).Add(certRenewBefore).After(caCert.NotAfter) {
+		return generatePostgresTLSCerts(serviceName, namespace, now)
+	}
+
+	if now.Add(certRenewBefore).Before(serverCert.NotAfter) {
+		return current, nil
+	}
+
+	caKey, err := parseECKeyPEM(current.CAKey)
+	if err != nil {
+		return generatePostgresTLSCerts(serviceName, namespace, now)
+	}
+	serverDER, serverKeyPEM, err := issueServerCert(serviceName, namespace, caCert, caKey, now)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+	serverCertPEM, err := encodeCertPEM(serverDER)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+	current.ServerCert = serverCertPEM
+	current.ServerKey = serverKeyPEM
+	return current, nil
+}
 
 // generatePostgresTLSCerts generates a self-signed CA and server certificate for
 // a PostgreSQL service. The server certificate includes SANs for all in-cluster
-// DNS names. Returns PEM-encoded CA cert, server cert, and server key.
-func generatePostgresTLSCerts(serviceName, namespace string) (caCert, serverCert, serverKey string, err error) {
+// DNS names.
+func generatePostgresTLSCerts(serviceName, namespace string, now time.Time) (postgresTLSMaterial, error) {
 	caKeyPair, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return "", "", "", fmt.Errorf("generating CA key: %w", err)
+		return postgresTLSMaterial{}, fmt.Errorf("generating CA key: %w", err)
 	}
 
-	now := time.Now()
 	caTemplate := &x509.Certificate{
 		Subject: pkix.Name{
 			CommonName: serviceName + "-ca",
 		},
 		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.AddDate(certValidityYears, 0, 0),
+		NotAfter:              now.AddDate(caValidityYears, 0, 0),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -39,17 +103,50 @@ func generatePostgresTLSCerts(serviceName, namespace string) (caCert, serverCert
 
 	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKeyPair.PublicKey, caKeyPair)
 	if err != nil {
-		return "", "", "", fmt.Errorf("creating CA certificate: %w", err)
+		return postgresTLSMaterial{}, fmt.Errorf("creating CA certificate: %w", err)
 	}
 
 	caParsed, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		return "", "", "", fmt.Errorf("parsing CA certificate: %w", err)
+		return postgresTLSMaterial{}, fmt.Errorf("parsing CA certificate: %w", err)
 	}
 
+	serverDER, serverKeyPEM, err := issueServerCert(serviceName, namespace, caParsed, caKeyPair, now)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+
+	caCertPEM, err := encodeCertPEM(caDER)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+
+	caKeyPEM, err := encodeECKeyPEM(caKeyPair)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+
+	serverCertPEM, err := encodeCertPEM(serverDER)
+	if err != nil {
+		return postgresTLSMaterial{}, err
+	}
+
+	return postgresTLSMaterial{
+		CACert:     caCertPEM,
+		CAKey:      caKeyPEM,
+		ServerCert: serverCertPEM,
+		ServerKey:  serverKeyPEM,
+	}, nil
+}
+
+// issueServerCert creates a new server key pair and a certificate for it signed by
+// the given CA. It returns the DER certificate and the PEM encoded server key.
+func issueServerCert(
+	serviceName, namespace string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, now time.Time,
+) ([]byte, string, error) {
 	serverKeyPair, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return "", "", "", fmt.Errorf("generating server key: %w", err)
+		return nil, "", fmt.Errorf("generating server key: %w", err)
 	}
 
 	serverTemplate := &x509.Certificate{
@@ -57,7 +154,7 @@ func generatePostgresTLSCerts(serviceName, namespace string) (caCert, serverCert
 			CommonName: serviceName,
 		},
 		NotBefore: now.Add(-time.Hour),
-		NotAfter:  now.AddDate(certValidityYears, 0, 0),
+		NotAfter:  now.AddDate(serverValidityYears, 0, 0),
 		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{
 			x509.ExtKeyUsageServerAuth,
@@ -65,27 +162,16 @@ func generatePostgresTLSCerts(serviceName, namespace string) (caCert, serverCert
 		DNSNames: postgresSANs(serviceName, namespace),
 	}
 
-	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caParsed, &serverKeyPair.PublicKey, caKeyPair)
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caCert, &serverKeyPair.PublicKey, caKey)
 	if err != nil {
-		return "", "", "", fmt.Errorf("creating server certificate: %w", err)
-	}
-
-	caCertPEM, err := encodeCertPEM(caDER)
-	if err != nil {
-		return "", "", "", err
-	}
-
-	serverCertPEM, err := encodeCertPEM(serverDER)
-	if err != nil {
-		return "", "", "", err
+		return nil, "", fmt.Errorf("creating server certificate: %w", err)
 	}
 
 	serverKeyPEM, err := encodeECKeyPEM(serverKeyPair)
 	if err != nil {
-		return "", "", "", err
+		return nil, "", err
 	}
-
-	return caCertPEM, serverCertPEM, serverKeyPEM, nil
+	return serverDER, serverKeyPEM, nil
 }
 
 // postgresSANs returns the DNS Subject Alternative Names for a PostgreSQL
@@ -118,4 +204,20 @@ func encodeECKeyPEM(key *ecdsa.PrivateKey) (string, error) {
 		return "", fmt.Errorf("encoding key PEM: %w", err)
 	}
 	return buf.String(), nil
+}
+
+func parseCertPEM(data string) (*x509.Certificate, error) {
+	block, _ := pem.Decode([]byte(data))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("no PEM certificate found")
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func parseECKeyPEM(data string) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode([]byte(data))
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return nil, fmt.Errorf("no PEM EC private key found")
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
 }

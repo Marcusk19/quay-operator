@@ -957,6 +957,44 @@ func TestApplyPostgresTLS(t *testing.T) {
 		}
 	}
 
+	t.Run("annotates the pod template with the TLS material hash so renewed certs roll out", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+				},
+			},
+		}
+		hashFor := func(cert string) string {
+			dep := makePostgresDep("test-quay-database", "postgres")
+			applyPostgresTLS(quay, dep, v1.ComponentPostgres, &quaycontext.QuayRegistryContext{
+				PostgresTLSCA:   "ca",
+				PostgresTLSCert: cert,
+			})
+			return dep.Spec.Template.Annotations[postgresTLSHashAnnotation]
+		}
+
+		first := hashFor("cert-1")
+		assert.NotEmpty(t, first)
+		assert.Equal(t, first, hashFor("cert-1"), "hash must be stable")
+		assert.NotEqual(t, first, hashFor("cert-2"), "hash must change when the certificate changes")
+	})
+
+	t.Run("sets no hash annotation when there is no TLS material", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+				},
+			},
+		}
+		dep := makePostgresDep("test-quay-database", "postgres")
+		applyPostgresTLS(quay, dep, v1.ComponentPostgres, &quaycontext.QuayRegistryContext{})
+		assert.NotContains(t, dep.Spec.Template.Annotations, postgresTLSHashAnnotation)
+	})
+
 	t.Run("injects init container and volume when TLS enabled", func(t *testing.T) {
 		quay := &v1.QuayRegistry{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},

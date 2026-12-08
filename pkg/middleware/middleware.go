@@ -27,6 +27,10 @@ const (
 	configSecretPrefix    = "quay-config-secret"
 	fieldGroupsAnnotation = "quay-managed-fieldgroups"
 	stsRoleHashAnnotation = "quay.redhat.com/sts-role-hash"
+	// postgresTLSHashAnnotation changes with the PostgreSQL TLS material so the
+	// database pod restarts and serves a renewed certificate (PostgreSQL reads it
+	// only at start or reload).
+	postgresTLSHashAnnotation = "quay.redhat.com/postgres-tls-hash"
 
 	readOnlyVolumeName = "readonly-service-key"
 	readOnlyMountPath  = "/conf/readonly"
@@ -590,6 +594,17 @@ func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.Com
 	}
 
 	tlsSecretName := postgresTLSSecretName(quay, kind, override)
+
+	tlsCA, tlsCert := qctx.PostgresTLSCA, qctx.PostgresTLSCert
+	if kind == v1.ComponentClairPostgres {
+		tlsCA, tlsCert = qctx.ClairPostgresTLSCA, qctx.ClairPostgresTLSCert
+	}
+	if tlsCert != "" {
+		if dep.Spec.Template.Annotations == nil {
+			dep.Spec.Template.Annotations = map[string]string{}
+		}
+		dep.Spec.Template.Annotations[postgresTLSHashAnnotation] = fmt.Sprintf("%x", sha256.Sum256([]byte(tlsCA+"\n"+tlsCert)))
+	}
 
 	if !qctx.SupportsRoutes {
 		pgGroup := int64(26)

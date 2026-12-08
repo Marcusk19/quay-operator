@@ -52,12 +52,14 @@ const (
 	clairDbRootPw = "CLAIR_DB_ROOT_PW"
 	clairDbName   = "CLAIR_DB_NAME"
 
-	postgresTLSCA        = "POSTGRES_TLS_CA"
-	postgresTLSCert      = "POSTGRES_TLS_CERT"
-	postgresTLSKey       = "POSTGRES_TLS_KEY"
-	clairPostgresTLSCA   = "CLAIRPOSTGRES_TLS_CA"
-	clairPostgresTLSCert = "CLAIRPOSTGRES_TLS_CERT"
-	clairPostgresTLSKey  = "CLAIRPOSTGRES_TLS_KEY"
+	postgresTLSCA         = "POSTGRES_TLS_CA"
+	postgresTLSCAKey      = "POSTGRES_TLS_CA_KEY"
+	postgresTLSCert       = "POSTGRES_TLS_CERT"
+	postgresTLSKey        = "POSTGRES_TLS_KEY"
+	clairPostgresTLSCA    = "CLAIRPOSTGRES_TLS_CA"
+	clairPostgresTLSCAKey = "CLAIRPOSTGRES_TLS_CA_KEY"
+	clairPostgresTLSCert  = "CLAIRPOSTGRES_TLS_CERT"
+	clairPostgresTLSKey   = "CLAIRPOSTGRES_TLS_KEY"
 )
 
 // checkDeprecatedManagedKeys populates the provided quay context with information we
@@ -95,9 +97,13 @@ func (r *QuayRegistryReconciler) checkDeprecatedManagedKeys(
 		qctx.ClairDbRootPw = string(secret.Data[clairDbRootPw])
 		qctx.ClairDbName = string(secret.Data[clairDbName])
 		qctx.PostgresTLSCA = string(secret.Data[postgresTLSCA])
+		qctx.PostgresTLSCAKey = string(secret.Data[postgresTLSCAKey])
+		qctx.PostgresTLSCAKey = string(secret.Data[postgresTLSCAKey])
 		qctx.PostgresTLSCert = string(secret.Data[postgresTLSCert])
 		qctx.PostgresTLSKey = string(secret.Data[postgresTLSKey])
 		qctx.ClairPostgresTLSCA = string(secret.Data[clairPostgresTLSCA])
+		qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
+		qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
 		qctx.ClairPostgresTLSCert = string(secret.Data[clairPostgresTLSCert])
 		qctx.ClairPostgresTLSKey = string(secret.Data[clairPostgresTLSKey])
 		break
@@ -135,9 +141,11 @@ func (r *QuayRegistryReconciler) checkManagedKeys(
 	qctx.ClairDbRootPw = string(secret.Data[clairDbRootPw])
 	qctx.ClairDbName = string(secret.Data[clairDbName])
 	qctx.PostgresTLSCA = string(secret.Data[postgresTLSCA])
+	qctx.PostgresTLSCAKey = string(secret.Data[postgresTLSCAKey])
 	qctx.PostgresTLSCert = string(secret.Data[postgresTLSCert])
 	qctx.PostgresTLSKey = string(secret.Data[postgresTLSKey])
 	qctx.ClairPostgresTLSCA = string(secret.Data[clairPostgresTLSCA])
+	qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
 	qctx.ClairPostgresTLSCert = string(secret.Data[clairPostgresTLSCert])
 	qctx.ClairPostgresTLSKey = string(secret.Data[clairPostgresTLSKey])
 	return nil

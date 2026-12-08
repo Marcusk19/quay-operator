@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	testlogr "github.com/go-logr/logr/testing"
@@ -1734,6 +1735,85 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Contains(t, ctx.DbUri, "sslmode=verify-full")
 		assert.Contains(t, ctx.DbUri, "sslrootcert")
 		assert.Contains(t, string(managedKeys.Data["DB_URI"]), "sslmode=verify-full")
+	})
+
+	t.Run("persists the CA key and reuses valid certs on the next reconcile", func(t *testing.T) {
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		pieces, err := Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+		assert.NotEmpty(t, ctx.PostgresTLSCAKey)
+		managedKeys := findManagedKeys(t, pieces, quay)
+		assert.Equal(t, ctx.PostgresTLSCAKey, string(managedKeys.Data["POSTGRES_TLS_CA_KEY"]))
+
+		before := ctx
+		_, err = Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+		assert.Equal(t, before.PostgresTLSCA, ctx.PostgresTLSCA)
+		assert.Equal(t, before.PostgresTLSCert, ctx.PostgresTLSCert)
+		assert.Equal(t, before.PostgresTLSKey, ctx.PostgresTLSKey)
+	})
+
+	t.Run("renews a postgres leaf near expiry and keeps the CA", func(t *testing.T) {
+		// issued 11 months and 10 days ago: the 1 year leaf has about 20 days left
+		material, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now().AddDate(0, -11, -10))
+		require.NoError(t, err)
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+			PostgresTLSCA:            material.CACert,
+			PostgresTLSCAKey:         material.CAKey,
+			PostgresTLSCert:          material.ServerCert,
+			PostgresTLSKey:           material.ServerKey,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		pieces, err := Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+
+		assert.Equal(t, material.CACert, ctx.PostgresTLSCA)
+		assert.NotEqual(t, material.ServerCert, ctx.PostgresTLSCert)
+		managedKeys := findManagedKeys(t, pieces, quay)
+		assert.Equal(t, ctx.PostgresTLSCert, string(managedKeys.Data["POSTGRES_TLS_CERT"]))
+	})
+
+	t.Run("renews a clairpostgres leaf near expiry and keeps the CA", func(t *testing.T) {
+		material, err := generatePostgresTLSCerts("test-clair-postgres", "test-ns", time.Now().AddDate(0, -11, -10))
+		require.NoError(t, err)
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+			ClairPostgresTLSCA:       material.CACert,
+			ClairPostgresTLSCAKey:    material.CAKey,
+			ClairPostgresTLSCert:     material.ServerCert,
+			ClairPostgresTLSKey:      material.ServerKey,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true},
+			{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		pieces, err := Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+
+		assert.Equal(t, material.CACert, ctx.ClairPostgresTLSCA)
+		assert.NotEqual(t, material.ServerCert, ctx.ClairPostgresTLSCert)
+		managedKeys := findManagedKeys(t, pieces, quay)
+		assert.Equal(t, ctx.ClairPostgresTLSCAKey, string(managedKeys.Data["CLAIRPOSTGRES_TLS_CA_KEY"]))
 	})
 
 	t.Run("generates certs when TLS enabled on clairpostgres", func(t *testing.T) {

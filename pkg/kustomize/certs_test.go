@@ -13,8 +13,9 @@ import (
 )
 
 func TestGeneratePostgresTLSCerts(t *testing.T) {
-	caCertPEM, serverCertPEM, serverKeyPEM, err := generatePostgresTLSCerts("test-quay-database", "test-ns")
+	material, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now())
 	require.NoError(t, err)
+	caCertPEM, serverCertPEM, serverKeyPEM := material.CACert, material.ServerCert, material.ServerKey
 
 	assert.NotEmpty(t, caCertPEM)
 	assert.NotEmpty(t, serverCertPEM)
@@ -65,10 +66,17 @@ func TestGeneratePostgresTLSCerts(t *testing.T) {
 		assert.Equal(t, elliptic.P256(), serverKey.Curve)
 	})
 
-	t.Run("10-year validity", func(t *testing.T) {
-		expectedExpiry := time.Now().AddDate(certValidityYears, 0, 0)
-		assert.WithinDuration(t, expectedExpiry, caCert.NotAfter, 2*time.Hour)
-		assert.WithinDuration(t, expectedExpiry, serverCert.NotAfter, 2*time.Hour)
+	t.Run("CA is valid for 5 years and server cert for 1 year", func(t *testing.T) {
+		assert.WithinDuration(t, time.Now().AddDate(5, 0, 0), caCert.NotAfter, 2*time.Hour)
+		assert.WithinDuration(t, time.Now().AddDate(1, 0, 0), serverCert.NotAfter, 2*time.Hour)
+	})
+
+	t.Run("CA key is returned and matches the CA cert", func(t *testing.T) {
+		caKey := parseECKey(t, material.CAKey)
+		caPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+		require.True(t, ok)
+		assert.True(t, caKey.PublicKey.Equal(caPub))
+		assert.Equal(t, elliptic.P256(), caKey.Curve)
 	})
 
 	t.Run("server cert has ServerAuth extended key usage", func(t *testing.T) {
@@ -83,13 +91,13 @@ func TestGeneratePostgresTLSCerts(t *testing.T) {
 }
 
 func TestGeneratePostgresTLSCerts_UniqueSerials(t *testing.T) {
-	_, cert1PEM, _, err := generatePostgresTLSCerts("svc1", "ns1")
+	m1, err := generatePostgresTLSCerts("svc1", "ns1", time.Now())
 	require.NoError(t, err)
-	_, cert2PEM, _, err := generatePostgresTLSCerts("svc1", "ns1")
+	m2, err := generatePostgresTLSCerts("svc1", "ns1", time.Now())
 	require.NoError(t, err)
 
-	cert1 := parseCert(t, cert1PEM)
-	cert2 := parseCert(t, cert2PEM)
+	cert1 := parseCert(t, m1.ServerCert)
+	cert2 := parseCert(t, m2.ServerCert)
 	assert.NotEqual(t, cert1.SerialNumber, cert2.SerialNumber)
 }
 
@@ -103,6 +111,118 @@ func TestPostgresSANs(t *testing.T) {
 		"localhost",
 	}
 	assert.Equal(t, expected, sans)
+}
+
+func TestEnsurePostgresTLSCerts(t *testing.T) {
+	const svc, ns = "test-quay-database", "test-ns"
+	start := time.Now()
+	day := 24 * time.Hour
+
+	initial, err := generatePostgresTLSCerts(svc, ns, start)
+	require.NoError(t, err)
+
+	t.Run("generates everything when nothing is stored", func(t *testing.T) {
+		got, err := ensurePostgresTLSCerts(svc, ns, postgresTLSMaterial{}, start)
+		require.NoError(t, err)
+		assert.NotEmpty(t, got.CACert)
+		assert.NotEmpty(t, got.CAKey)
+		assert.NotEmpty(t, got.ServerCert)
+		assert.NotEmpty(t, got.ServerKey)
+	})
+
+	t.Run("keeps valid certificates unchanged", func(t *testing.T) {
+		got, err := ensurePostgresTLSCerts(svc, ns, initial, start.Add(200*day))
+		require.NoError(t, err)
+		assert.Equal(t, initial, got)
+	})
+
+	t.Run("keeps certificates just outside the renewal window", func(t *testing.T) {
+		now := parseCert(t, initial.ServerCert).NotAfter.Add(-certRenewBefore - day)
+		got, err := ensurePostgresTLSCerts(svc, ns, initial, now)
+		require.NoError(t, err)
+		assert.Equal(t, initial, got)
+	})
+
+	t.Run("reissues a leaf inside the renewal window and keeps the CA", func(t *testing.T) {
+		now := parseCert(t, initial.ServerCert).NotAfter.Add(-10 * day)
+		got, err := ensurePostgresTLSCerts(svc, ns, initial, now)
+		require.NoError(t, err)
+
+		assert.Equal(t, initial.CACert, got.CACert, "CA must be kept so existing clients keep trusting the server")
+		assert.Equal(t, initial.CAKey, got.CAKey)
+		assert.NotEqual(t, initial.ServerCert, got.ServerCert)
+		assert.NotEqual(t, initial.ServerKey, got.ServerKey)
+
+		leaf := parseCert(t, got.ServerCert)
+		assert.WithinDuration(t, now.AddDate(1, 0, 0), leaf.NotAfter, 2*time.Hour)
+		assert.Equal(t, postgresSANs(svc, ns), leaf.DNSNames)
+
+		roots := x509.NewCertPool()
+		roots.AddCert(parseCert(t, initial.CACert))
+		_, err = leaf.Verify(x509.VerifyOptions{
+			Roots:       roots,
+			CurrentTime: now,
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		})
+		assert.NoError(t, err)
+
+		key := parseECKey(t, got.ServerKey)
+		pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+		require.True(t, ok)
+		assert.True(t, key.PublicKey.Equal(pub))
+	})
+
+	t.Run("reissues an expired leaf", func(t *testing.T) {
+		now := parseCert(t, initial.ServerCert).NotAfter.Add(day)
+		got, err := ensurePostgresTLSCerts(svc, ns, initial, now)
+		require.NoError(t, err)
+		assert.Equal(t, initial.CACert, got.CACert)
+		assert.NotEqual(t, initial.ServerCert, got.ServerCert)
+	})
+
+	t.Run("regenerates CA and leaf when the CA key was never stored", func(t *testing.T) {
+		legacy := initial
+		legacy.CAKey = ""
+		now := parseCert(t, initial.ServerCert).NotAfter.Add(-10 * day)
+		got, err := ensurePostgresTLSCerts(svc, ns, legacy, now)
+		require.NoError(t, err)
+		assert.NotEqual(t, initial.CACert, got.CACert)
+		assert.NotEmpty(t, got.CAKey)
+
+		roots := x509.NewCertPool()
+		roots.AddCert(parseCert(t, got.CACert))
+		_, err = parseCert(t, got.ServerCert).Verify(x509.VerifyOptions{
+			Roots:       roots,
+			CurrentTime: now,
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		})
+		assert.NoError(t, err)
+	})
+
+	t.Run("keeps legacy certificates without a CA key while they are valid", func(t *testing.T) {
+		legacy := initial
+		legacy.CAKey = ""
+		got, err := ensurePostgresTLSCerts(svc, ns, legacy, start.Add(100*day))
+		require.NoError(t, err)
+		assert.Equal(t, legacy, got)
+	})
+
+	t.Run("rotates the CA when it cannot cover a fresh leaf", func(t *testing.T) {
+		now := parseCert(t, initial.CACert).NotAfter.Add(-200 * day)
+		got, err := ensurePostgresTLSCerts(svc, ns, initial, now)
+		require.NoError(t, err)
+		assert.NotEqual(t, initial.CACert, got.CACert)
+		assert.True(t, parseCert(t, got.ServerCert).NotAfter.Before(parseCert(t, got.CACert).NotAfter))
+	})
+
+	t.Run("regenerates when stored material is unparseable", func(t *testing.T) {
+		broken := initial
+		broken.ServerCert = "not a certificate"
+		got, err := ensurePostgresTLSCerts(svc, ns, broken, start)
+		require.NoError(t, err)
+		assert.NotEqual(t, initial.CACert, got.CACert)
+		parseCert(t, got.ServerCert)
+	})
 }
 
 func parseCert(t *testing.T, pemData string) *x509.Certificate {
