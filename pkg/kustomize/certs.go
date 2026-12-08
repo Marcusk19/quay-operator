@@ -41,14 +41,19 @@ type postgresTLSMaterial struct {
 //   - CA unable to cover a fresh server certificate, or valid for longer than the
 //     CA lifetime generated today (certificates from older operator versions are
 //     valid for 10 years): new CA and server certificate;
-//   - server certificate inside the renewal window, expired, or valid for longer
-//     than the server lifetime generated today: new server certificate under the
+//   - server certificate inside the renewal window, expired, valid for longer
+//     than the server lifetime generated today, signed by another CA, or issued
+//     for another key than the stored one: new server certificate under the
 //     stored CA. When the stored CA key is missing (secrets written by earlier
 //     operator versions) or does not belong to the stored CA, nothing is signed
 //     with it and the CA is rotated too.
 //
 // A reissued certificate is within policy, so each rule fires once.
 func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMaterial, now time.Time) (postgresTLSMaterial, error) {
+	// Lifetimes are issued and checked in UTC, the zone certificates carry. In a
+	// zone with daylight saving, a year added to local time is an hour longer or
+	// shorter in UTC, which exceedsValidity would take for an over-long lifetime.
+	now = now.UTC()
 	caCert, err := parseCertPEM(current.CACert)
 	if err != nil {
 		return generatePostgresTLSCerts(serviceName, namespace, now)
@@ -57,7 +62,8 @@ func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMa
 	if err != nil {
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
-	if _, err := parseECKeyPEM(current.ServerKey); err != nil {
+	serverKey, err := parseECKeyPEM(current.ServerKey)
+	if err != nil {
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
 
@@ -68,7 +74,14 @@ func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMa
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
 
-	if now.Add(certRenewBefore).Before(serverCert.NotAfter) && !exceedsValidity(serverCert, serverValidityYears) {
+	// Stored material is kept only while it is usable as it is: the leaf is out of
+	// the renewal window and within policy, and the Secret holds a key that belongs
+	// to the leaf and a leaf signed by the stored CA. Anything else is reissued
+	// under the stored CA below, which also covers a hand-edited or partly
+	// restored Secret. Signature and CA flags are checked here, not expiry, so an
+	// expired leaf is renewed under its CA instead of rotating the CA.
+	if now.Add(certRenewBefore).Before(serverCert.NotAfter) && !exceedsValidity(serverCert, serverValidityYears) &&
+		serverKey.PublicKey.Equal(serverCert.PublicKey) && serverCert.CheckSignatureFrom(caCert) == nil {
 		return current, nil
 	}
 
@@ -100,6 +113,7 @@ func exceedsValidity(cert *x509.Certificate, years int) bool {
 // a PostgreSQL service. The server certificate includes SANs for all in-cluster
 // DNS names.
 func generatePostgresTLSCerts(serviceName, namespace string, now time.Time) (postgresTLSMaterial, error) {
+	now = now.UTC() // see ensurePostgresTLSCerts
 	caKeyPair, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return postgresTLSMaterial{}, fmt.Errorf("generating CA key: %w", err)

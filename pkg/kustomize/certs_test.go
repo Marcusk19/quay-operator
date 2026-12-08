@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"testing"
 	"time"
+	_ "time/tzdata" // zone rules for the daylight saving tests, independent of the host
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -273,6 +274,47 @@ func TestEnsurePostgresTLSCerts(t *testing.T) {
 		assert.NoError(t, err, "the new leaf must chain to the CA clients trust")
 	})
 
+	t.Run("reissues a leaf whose key does not belong to the leaf and keeps the CA", func(t *testing.T) {
+		other, err := generatePostgresTLSCerts(svc, ns, start)
+		require.NoError(t, err)
+		mismatched := initial
+		mismatched.ServerKey = other.ServerKey
+
+		got, err := ensurePostgresTLSCerts(svc, ns, mismatched, start)
+		require.NoError(t, err)
+		assert.Equal(t, initial.CACert, got.CACert)
+		assert.Equal(t, initial.CAKey, got.CAKey)
+		assert.NotEqual(t, initial.ServerCert, got.ServerCert)
+		assertServes(t, got, start)
+	})
+
+	t.Run("reissues a leaf that was not signed by the stored CA and keeps the CA", func(t *testing.T) {
+		other, err := generatePostgresTLSCerts(svc, ns, start)
+		require.NoError(t, err)
+		foreign := initial
+		foreign.ServerCert, foreign.ServerKey = other.ServerCert, other.ServerKey
+
+		got, err := ensurePostgresTLSCerts(svc, ns, foreign, start)
+		require.NoError(t, err)
+		assert.Equal(t, initial.CACert, got.CACert)
+		assert.Equal(t, initial.CAKey, got.CAKey)
+		assert.NotEqual(t, other.ServerCert, got.ServerCert)
+		assertServes(t, got, start)
+	})
+
+	t.Run("rotates the CA when a mismatched leaf cannot be reissued under it", func(t *testing.T) {
+		other, err := generatePostgresTLSCerts(svc, ns, start)
+		require.NoError(t, err)
+		foreign := initial
+		foreign.CAKey = ""
+		foreign.ServerCert, foreign.ServerKey = other.ServerCert, other.ServerKey
+
+		got, err := ensurePostgresTLSCerts(svc, ns, foreign, start)
+		require.NoError(t, err)
+		assert.NotEqual(t, initial.CACert, got.CACert)
+		assertServes(t, got, start)
+	})
+
 	t.Run("regenerates when stored material is unparseable", func(t *testing.T) {
 		broken := initial
 		broken.ServerCert = "not a certificate"
@@ -370,4 +412,53 @@ func bigSerial(t *testing.T) *big.Int {
 	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
 	require.NoError(t, err)
 	return n
+}
+
+// TestEnsurePostgresTLSCertsAcrossDaylightSaving pins instants whose wall clock
+// date one year (or five) later has a different UTC offset. A certificate issued
+// then must be kept by the next reconcile: the lifetime check runs in UTC, so
+// issuing must not depend on the zone of the caller's clock.
+func TestEnsurePostgresTLSCertsAcrossDaylightSaving(t *testing.T) {
+	const svc, ns = "test-quay-database", "test-ns"
+	cases := []struct {
+		zone string
+		at   [6]int // year, month, day, hour, minute, second in the zone
+	}{
+		{"America/New_York", [6]int{2026, 3, 10, 12, 0, 0}}, // leaf: EDT now, EST a year later
+		{"America/New_York", [6]int{2026, 3, 8, 12, 0, 0}},  // CA: EDT now, EST five years later
+		{"America/New_York", [6]int{2027, 11, 5, 12, 0, 0}}, // leaf: EDT now, EST a year later
+		{"Australia/Sydney", [6]int{2026, 4, 4, 12, 0, 0}},  // AEDT now, AEST a year later (daylight saving ends 5 Apr 2026, 4 Apr 2027)
+		{"Europe/London", [6]int{2027, 10, 30, 12, 0, 0}},   // BST now, GMT a year later (BST ends 31 Oct 2027, 29 Oct 2028)
+	}
+	for _, tc := range cases {
+		loc, err := time.LoadLocation(tc.zone)
+		require.NoError(t, err)
+		a := tc.at
+		now := time.Date(a[0], time.Month(a[1]), a[2], a[3], a[4], a[5], 0, loc)
+
+		t.Run(tc.zone+" "+now.Format("2006-01-02"), func(t *testing.T) {
+			issued, err := ensurePostgresTLSCerts(svc, ns, postgresTLSMaterial{}, now)
+			require.NoError(t, err)
+
+			again, err := ensurePostgresTLSCerts(svc, ns, issued, now.Add(time.Minute))
+			require.NoError(t, err)
+			assert.Equal(t, issued, again, "a second reconcile must not reissue what was just issued")
+			assert.False(t, exceedsValidity(parseCert(t, issued.ServerCert), serverValidityYears))
+			assert.False(t, exceedsValidity(parseCert(t, issued.CACert), caValidityYears))
+		})
+	}
+}
+
+// assertServes checks the leaf and its key belong together and that the leaf
+// chains to the CA stored with it.
+func assertServes(t *testing.T, m postgresTLSMaterial, now time.Time) {
+	t.Helper()
+	leaf := parseCert(t, m.ServerCert)
+	assert.True(t, parseECKey(t, m.ServerKey).PublicKey.Equal(leaf.PublicKey), "server key must match the server certificate")
+	roots := x509.NewCertPool()
+	roots.AddCert(parseCert(t, m.CACert))
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	assert.NoError(t, err, "server certificate must chain to the stored CA")
 }
