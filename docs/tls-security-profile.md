@@ -11,18 +11,36 @@ Mirror workers inherit the same settings automatically via the shared `config.ya
 | Scenario | Result |
 |----------|--------|
 | OpenShift cluster with no TLS profile set (nil) | Defaults to **Intermediate** (TLSv1.2 + TLSv1.3) |
-| OpenShift cluster with explicit profile (Old/Intermediate/Modern/Custom) | Translates to matching `SSL_PROTOCOLS` and `SSL_CIPHERS` |
-| User sets `SSL_PROTOCOLS` or `SSL_CIPHERS` in `configBundleSecret` | **User values take precedence** — cluster profile is not applied |
+| OpenShift cluster with explicit profile (Old/Intermediate/Modern/Custom) | Translates to matching `SSL_PROTOCOLS`, `SSL_CIPHERS` and `SSL_CIPHERSUITES`, plus `SSL_ECDH_CURVES` (see below) |
+| User sets any of `SSL_PROTOCOLS`, `SSL_CIPHERS`, `SSL_CIPHERSUITES` or `SSL_ECDH_CURVES` in `configBundleSecret` | **User values take precedence** — the operator steps aside and injects none of the four keys, so set all you need |
 | Vanilla Kubernetes (no `config.openshift.io` API) | Gracefully skipped — no TLS settings injected |
 
 ### Profile Mapping
 
-| OpenShift Profile | SSL_PROTOCOLS | Ciphers |
-|-------------------|---------------|---------|
-| Old | TLSv1, TLSv1.1, TLSv1.2, TLSv1.3 | Full legacy set |
-| Intermediate (default) | TLSv1.2, TLSv1.3 | Modern + legacy ECDHE/DHE ciphers |
-| Modern | TLSv1.3 | TLS 1.3 ciphers only |
-| Custom | Based on `minTLSVersion` | User-specified cipher list |
+| OpenShift Profile | SSL_PROTOCOLS | Ciphers | SSL_ECDH_CURVES |
+|-------------------|---------------|---------|-----------------|
+| Old | TLSv1, TLSv1.1, TLSv1.2, TLSv1.3 | Full legacy set | default list (below) |
+| Intermediate (default, also an unset profile) | TLSv1.2, TLSv1.3 | Modern + legacy ECDHE/DHE ciphers | default list (below) |
+| Modern | TLSv1.3 | TLS 1.3 ciphers only | default list (below) |
+| Custom | Based on `minTLSVersion` | User-specified cipher list | not set (nginx defaults) |
+| Custom with no `custom` spec | TLSv1.2, TLSv1.3 (as Intermediate) | As Intermediate | default list (below) |
+
+### Supported Groups (`SSL_ECDH_CURVES`)
+
+For every profile except Custom with a spec, the operator sets `SSL_ECDH_CURVES` to the same list:
+
+```
+?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1
+```
+
+- It prefers the hybrid post-quantum group `X25519MLKEM768`.
+- The `?` prefix tells OpenSSL to skip a group the crypto provider does not offer instead of failing to load the list. The RHEL FIPS provider has neither `X25519MLKEM768` nor `X25519`, so without the prefix nginx does not start there.
+- `prime256v1`, `secp384r1` and `secp521r1` are unprefixed because every provider has them. `secp384r1` and `secp521r1` keep clients that only speak P-384 or P-521 connecting.
+- The operator writes the list into `config.yaml` as a YAML list, one group per item. Quay joins the items with `:` when it builds the nginx configuration.
+
+### User Override
+
+The operator does not touch any of the TLS keys when `config.yaml` in the `configBundleSecret` already sets **any one** of `SSL_PROTOCOLS`, `SSL_CIPHERS`, `SSL_CIPHERSUITES` or `SSL_ECDH_CURVES`. Setting only `SSL_PROTOCOLS`, for example, also stops the operator from adding `SSL_ECDH_CURVES`, so add that key yourself if you want the groups above.
 
 ## Architecture
 
@@ -41,6 +59,8 @@ Mirror workers inherit the same settings automatically via the shared `config.ya
                     │  QuayRegistryContext      │ pkg/context/context.go
                     │  .SSLProtocols            │
                     │  .SSLCiphers              │
+                    │  .SSLCiphersuites         │
+                    │  .SSLECDHCurves           │
                     └───────────┬──────────────┘
                                 │ consumed by
                     ┌───────────▼──────────────┐
@@ -48,6 +68,8 @@ Mirror workers inherit the same settings automatically via the shared `config.ya
                     │  → config.yaml            │
                     │    SSL_PROTOCOLS: [...]    │
                     │    SSL_CIPHERS: [...]      │
+                    │    SSL_CIPHERSUITES: [...] │
+                    │    SSL_ECDH_CURVES: [...]  │
                     └───────────────────────────┘
 ```
 
@@ -58,7 +80,7 @@ Mirror workers inherit the same settings automatically via the shared `config.ya
 | `controllers/quay/tls.go` | TLS profile detection and translation logic |
 | `controllers/quay/tls_test.go` | Unit + integration tests |
 | `controllers/quay/quayregistry_controller.go` | Calls `checkTLSSecurityProfile()` during reconcile |
-| `pkg/context/context.go` | `SSLProtocols` and `SSLCiphers` fields on context |
+| `pkg/context/context.go` | `SSLProtocols`, `SSLCiphers`, `SSLCiphersuites` and `SSLECDHCurves` fields on context |
 | `pkg/kustomize/kustomize.go` | Injects TLS settings into generated `config.yaml` |
 | `main.go` | Registers `configv1` scheme |
 | `config/rbac/role.yaml` | RBAC: `get`/`watch` on `config.openshift.io/apiservers` |
@@ -81,7 +103,8 @@ This covers:
 - `TestTranslateTLSProfile` — All profile types (nil, Old, Intermediate, Modern, Custom, Custom-with-nil-spec)
 - `TestTlsVersionToProtocols` — MinTLSVersion → nginx protocol string mapping
 - `TestTlsCiphersToString` — Cipher list → OpenSSL colon-separated format
-- `TestCheckTLSSecurityProfile_UserOverride` — User-set SSL_PROTOCOLS/SSL_CIPHERS blocks inheritance
+- `TestTLSECDHCurves` — Supported groups per profile (nil, Old, Intermediate, Modern, Custom, Custom-with-nil-spec)
+- `TestCheckTLSSecurityProfile_UserOverride` — A user-set SSL_* key blocks inheritance
 - `TestCheckTLSSecurityProfile_VanillaK8s` — Graceful no-op when configv1 API is absent
 - `TestCheckTLSSecurityProfile_WithAPIServer` — Modern profile populates context correctly
 - `TestCheckTLSSecurityProfile_NilProfile` — Nil profile defaults to Intermediate

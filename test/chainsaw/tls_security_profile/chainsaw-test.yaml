@@ -91,14 +91,20 @@ spec:
             echo "FAIL: unable to read apiserver cluster TLS profile"
             exit 1
           fi
-          if [ "$PROFILE_TYPE" = "Modern" ]; then
-            echo "$CONFIG" | grep -q "SSL_ECDH_CURVES" || {
-              echo "FAIL: SSL_ECDH_CURVES not found for Modern profile"
+          # Every profile except Custom (and an unset profile, which the
+          # operator treats as Intermediate) gets the same supported groups.
+          # Join the list items of SSL_ECDH_CURVES with ":" and compare the
+          # whole string, so a dropped group or a missing "?" prefix fails.
+          if [ "$PROFILE_TYPE" != "Custom" ]; then
+            WANT_GROUPS='?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1'
+            GOT_GROUPS=$(echo "$CONFIG" | awk '
+              /^SSL_ECDH_CURVES:/ { in_list = 1; next }
+              in_list && /^- / { sub(/^- /, ""); gsub(/["\047]/, ""); items = items (items == "" ? "" : ":") $0; next }
+              in_list { in_list = 0 }
+              END { print items }')
+            if [ "$GOT_GROUPS" != "$WANT_GROUPS" ]; then
+              echo "FAIL: SSL_ECDH_CURVES for profile '${PROFILE_TYPE:-unset}' is '$GOT_GROUPS', want '$WANT_GROUPS'"
               exit 1
-            }
-            echo "$CONFIG" | grep -q "X25519MLKEM768" || {
-              echo "FAIL: Modern profile did not inject X25519MLKEM768"
-              exit 1
-            }
-            echo "PASS: Modern profile injected PQC supported groups"
+            fi
+            echo "PASS: profile '${PROFILE_TYPE:-unset}' injected the supported groups $GOT_GROUPS"
           fi

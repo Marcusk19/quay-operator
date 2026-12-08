@@ -76,15 +76,18 @@ func (r *QuayRegistryReconciler) checkTLSSecurityProfile(
 // The "?" prefix makes OpenSSL skip a group the provider does not offer instead
 // of failing to load the whole list; the RHEL FIPS provider has neither
 // X25519MLKEM768 nor X25519, so without the prefix nginx does not start there.
-// prime256v1 stays unprefixed as the group every provider has.
-const defaultSSLECDHCurves = "?X25519MLKEM768:?X25519:prime256v1"
+// prime256v1, secp384r1 and secp521r1 stay unprefixed: every provider has
+// them, and they keep P-384 and P-521 clients connecting, as they did when
+// installs with their own certificate used the image policy groups.
+const defaultSSLECDHCurves = "?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1"
 
 // tlsECDHCurves returns the SSL_ECDH_CURVES value for a cluster TLS profile.
 // Old, Intermediate, Modern and a nil profile (the OpenShift default, treated
-// as Intermediate) get the default list. A Custom profile gets "" and keeps
-// the nginx defaults.
+// as Intermediate) get the default list, and so does a Custom profile with no
+// custom spec, which translateTLSProfile also treats as Intermediate. A Custom
+// profile with a spec gets "" and keeps the nginx defaults.
 func tlsECDHCurves(profile *configv1.TLSSecurityProfile) string {
-	if profile != nil && profile.Type == configv1.TLSProfileCustomType {
+	if profile != nil && profile.Type == configv1.TLSProfileCustomType && profile.Custom != nil {
 		return ""
 	}
 	return defaultSSLECDHCurves

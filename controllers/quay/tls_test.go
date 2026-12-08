@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -137,7 +138,11 @@ func TestTLSECDHCurves(t *testing.T) {
 	// The leading "?" makes OpenSSL skip a group the provider does not have
 	// (the RHEL FIPS provider has no X25519MLKEM768 or X25519) instead of
 	// refusing to load the whole list.
-	const want = "?X25519MLKEM768:?X25519:prime256v1"
+	//
+	// secp384r1 and secp521r1 stay in the list because installs with their own
+	// certificate used to get the image policy groups, which include them, and
+	// clients that only speak P-384 or P-521 must keep connecting.
+	const want = "?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1"
 
 	for _, tt := range []struct {
 		name    string
@@ -149,7 +154,12 @@ func TestTLSECDHCurves(t *testing.T) {
 		{name: "Intermediate", profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileIntermediateType}, want: want},
 		{name: "Modern", profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileModernType}, want: want},
 		{
-			name: "Custom is left alone",
+			name:    "Custom with no custom spec is treated as Intermediate",
+			profile: &configv1.TLSSecurityProfile{Type: configv1.TLSProfileCustomType},
+			want:    want,
+		},
+		{
+			name: "Custom with a spec is left alone",
 			profile: &configv1.TLSSecurityProfile{
 				Type:   configv1.TLSProfileCustomType,
 				Custom: &configv1.CustomTLSProfile{},
@@ -158,8 +168,16 @@ func TestTLSECDHCurves(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tlsECDHCurves(tt.profile); got != tt.want {
+			got := tlsECDHCurves(tt.profile)
+			if got != tt.want {
 				t.Errorf("tlsECDHCurves() = %q, want %q", got, tt.want)
+			}
+			if tt.want != "" {
+				for _, group := range []string{"secp384r1", "secp521r1"} {
+					if !strings.Contains(":"+got+":", ":"+group+":") {
+						t.Errorf("tlsECDHCurves() = %q, missing %s", got, group)
+					}
+				}
 			}
 		})
 	}
@@ -343,7 +361,7 @@ func TestCheckTLSSecurityProfile_WithAPIServer(t *testing.T) {
 	if qctx.SSLCiphersuites == "" {
 		t.Error("expected non-empty SSLCiphersuites for Modern profile")
 	}
-	if want := "?X25519MLKEM768:?X25519:prime256v1"; qctx.SSLECDHCurves != want {
+	if want := "?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1"; qctx.SSLECDHCurves != want {
 		t.Errorf("SSLECDHCurves = %q, want %q", qctx.SSLECDHCurves, want)
 	}
 }
@@ -381,7 +399,7 @@ func TestCheckTLSSecurityProfile_NilProfile(t *testing.T) {
 	if qctx.SSLProtocols != "TLSv1.2 TLSv1.3" {
 		t.Errorf("SSLProtocols = %q, want %q", qctx.SSLProtocols, "TLSv1.2 TLSv1.3")
 	}
-	if want := "?X25519MLKEM768:?X25519:prime256v1"; qctx.SSLECDHCurves != want {
+	if want := "?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1"; qctx.SSLECDHCurves != want {
 		t.Errorf("SSLECDHCurves = %q, want %q", qctx.SSLECDHCurves, want)
 	}
 }
