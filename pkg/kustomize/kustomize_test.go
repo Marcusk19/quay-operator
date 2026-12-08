@@ -2020,3 +2020,162 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Contains(t, ctx.DbUri, "sslrootcert=%2Fconf%2Fstack%2Fextra_ca_certs%2Fservice-ca.crt")
 	})
 }
+
+// A managed registry whose config bundle pins a plaintext DB_URI must not look "changed" on every
+// reconcile just because the operator adds TLS parameters to the URI it persists.
+func TestInflateExplicitPlaintextDBURIDoesNotRetriggerUpgrade(t *testing.T) {
+	log := testlogr.NewTestLogger(t)
+	const sourceURI = "postgresql://user:pass@test-quay-database:5432/db"
+
+	quay := &v1.QuayRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+		Spec: v1.QuayRegistrySpec{
+			Components: []v1.Component{
+				{Kind: "postgres", Managed: true},
+				{Kind: "redis", Managed: true},
+				{Kind: "objectstorage", Managed: false},
+				{Kind: "mirror", Managed: false},
+				{Kind: "horizontalpodautoscaler", Managed: false},
+			},
+		},
+		Status: v1.QuayRegistryStatus{CurrentVersion: v1.QuayVersionCurrent},
+	}
+	bundle := func() *corev1.Secret {
+		return &corev1.Secret{
+			Data: map[string][]byte{
+				"config.yaml": encode(map[string]interface{}{
+					"SERVER_HOSTNAME": "quay.io",
+					"DB_URI":          sourceURI,
+				}),
+			},
+		}
+	}
+	hasUpgradeJob := func(pieces []client.Object) bool {
+		for _, obj := range pieces {
+			if job, ok := obj.(*batchv1.Job); ok && strings.Contains(job.Name, "quay-app-upgrade") {
+				return true
+			}
+		}
+		return false
+	}
+
+	first := quaycontext.QuayRegistryContext{}
+	pieces, err := Inflate(&first, quay, bundle(), log, false)
+	require.NoError(t, err)
+	assert.True(t, hasUpgradeJob(pieces), "first reconcile sees a new DB_URI and must run the upgrade job")
+	assert.Contains(t, first.DbUri, "sslmode=verify-full", "TLS is on by default for a managed postgres")
+
+	// Later reconcile: the operator reads back the URI it persisted (with TLS parameters) while the
+	// config bundle still carries the plaintext source URI.
+	second := quaycontext.QuayRegistryContext{DbUri: first.DbUri}
+	pieces, err = Inflate(&second, quay, bundle(), log, false)
+	require.NoError(t, err)
+	assert.False(t, hasUpgradeJob(pieces), "an unchanged DB_URI must not select the upgrade overlay again")
+	assert.Equal(t, first.DbUri, second.DbUri)
+
+	// A real change of the source URI still selects the upgrade overlay.
+	changed := bundle()
+	changed.Data["config.yaml"] = encode(map[string]interface{}{
+		"SERVER_HOSTNAME": "quay.io",
+		"DB_URI":          "postgresql://other:pass@test-quay-database:5432/db",
+	})
+	third := quaycontext.QuayRegistryContext{DbUri: first.DbUri}
+	pieces, err = Inflate(&third, quay, changed, log, false)
+	require.NoError(t, err)
+	assert.True(t, hasUpgradeJob(pieces), "a changed DB_URI must run the upgrade job")
+}
+
+// The Postgres major-version upgrade Jobs start Postgres from the shared conf-sample ConfigMaps. With TLS on by
+// default those samples contain `ssl = on`, so the Jobs need the certificate Secret too.
+func TestInflatePgUpgradeJobsMountTLSCerts(t *testing.T) {
+	log := testlogr.NewTestLogger(t)
+
+	newQuay := func(tls *v1.TLSOverride) *v1.QuayRegistry {
+		var overrides *v1.Override
+		if tls != nil {
+			overrides = &v1.Override{TLS: tls}
+		}
+		return &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: overrides},
+					{Kind: "clair", Managed: false},
+					{Kind: "clairpostgres", Managed: true, Overrides: overrides},
+					{Kind: "redis", Managed: true},
+					{Kind: "objectstorage", Managed: false},
+					{Kind: "mirror", Managed: false},
+					{Kind: "horizontalpodautoscaler", Managed: false},
+				},
+			},
+		}
+	}
+	bundle := &corev1.Secret{
+		Data: map[string][]byte{
+			"config.yaml": encode(map[string]interface{}{"SERVER_HOSTNAME": "quay.io"}),
+		},
+	}
+	findJob := func(t *testing.T, pieces []client.Object, suffix string) *batchv1.Job {
+		t.Helper()
+		for _, obj := range pieces {
+			if job, ok := obj.(*batchv1.Job); ok && strings.HasSuffix(job.Name, suffix) {
+				return job
+			}
+		}
+		t.Fatalf("job %q not found in Inflate output", suffix)
+		return nil
+	}
+	secretVolume := func(job *batchv1.Job) (string, bool) {
+		for _, vol := range job.Spec.Template.Spec.Volumes {
+			if vol.Name != "postgres-tls-certs" {
+				continue
+			}
+			if vol.Projected == nil || len(vol.Projected.Sources) != 1 || vol.Projected.Sources[0].Secret == nil {
+				return "", false
+			}
+			return vol.Projected.Sources[0].Secret.Name, true
+		}
+		return "", false
+	}
+	mountsCerts := func(job *batchv1.Job) bool {
+		for _, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
+			if mount.Name == "postgres-tls-certs" && mount.MountPath == "/tls-certs" && mount.ReadOnly {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tt := range []struct {
+		name     string
+		tls      *v1.TLSOverride
+		wantCert bool
+	}{
+		{name: "default", tls: nil, wantCert: true},
+		{name: "explicit enabled", tls: &v1.TLSOverride{Enabled: true}, wantCert: true},
+		{name: "opt-out", tls: &v1.TLSOverride{Enabled: false}, wantCert: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := quaycontext.QuayRegistryContext{NeedsPgUpgrade: true, NeedsClairPgUpgrade: true}
+			pieces, err := Inflate(&ctx, newQuay(tt.tls), bundle.DeepCopy(), log, true)
+			require.NoError(t, err)
+
+			quayJob := findJob(t, pieces, "quay-postgres-upgrade")
+			clairJob := findJob(t, pieces, "clair-postgres-upgrade")
+
+			name, ok := secretVolume(quayJob)
+			assert.Equal(t, tt.wantCert, ok, "quay postgres upgrade job TLS volume")
+			assert.Equal(t, tt.wantCert, mountsCerts(quayJob), "quay postgres upgrade job TLS mount")
+			if tt.wantCert {
+				assert.Equal(t, "test-postgres-tls", name)
+			}
+
+			name, ok = secretVolume(clairJob)
+			assert.Equal(t, tt.wantCert, ok, "clair postgres upgrade job TLS volume")
+			assert.Equal(t, tt.wantCert, mountsCerts(clairJob), "clair postgres upgrade job TLS mount")
+			if tt.wantCert {
+				assert.Equal(t, "test-clairpostgres-tls", name)
+			}
+		})
+	}
+}

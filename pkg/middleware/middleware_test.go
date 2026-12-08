@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"testing"
 
 	route "github.com/openshift/api/route/v1"
@@ -1767,4 +1768,86 @@ func findVolumeMountByName(deployment *appsv1.Deployment, containerName, name st
 		}
 	}
 	return nil
+}
+
+func TestApplyPostgresConfSampleTLS(t *testing.T) {
+	const (
+		key        = "postgresql.conf.sample"
+		baseSample = "max_connections = 100\n"
+	)
+
+	newQuay := func(postgresManaged, clairManaged bool, tls *v1.TLSOverride) *v1.QuayRegistry {
+		var overrides *v1.Override
+		if tls != nil {
+			overrides = &v1.Override{TLS: tls}
+		}
+		return &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: postgresManaged, Overrides: overrides},
+					{Kind: "clairpostgres", Managed: clairManaged, Overrides: overrides},
+				},
+			},
+		}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		cmName  string
+		quay    *v1.QuayRegistry
+		wantTLS bool
+	}{
+		{name: "quay default", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, nil), wantTLS: true},
+		{name: "quay explicit enabled", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: true}), wantTLS: true},
+		{name: "quay opt-out", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: false})},
+		{name: "quay unmanaged", cmName: "test-postgres-conf-sample", quay: newQuay(false, true, nil)},
+		{name: "clair default", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, nil), wantTLS: true},
+		{name: "clair explicit enabled", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: true}), wantTLS: true},
+		{name: "clair opt-out", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: false})},
+		{name: "clair unmanaged", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, false, nil)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.cmName},
+				Data:       map[string]string{key: baseSample},
+			}
+
+			result, err := Process(tt.quay, quaycontext.NewQuayRegistryContext(), cm, false)
+			require.NoError(t, err)
+
+			got := result.(*corev1.ConfigMap).Data[key]
+			if !tt.wantTLS {
+				assert.Equal(t, baseSample, got)
+				return
+			}
+			assert.Contains(t, got, baseSample)
+			assert.Contains(t, got, "\nssl = on\n")
+			assert.Contains(t, got, "ssl_cert_file = '/tls-certs/tls.crt'")
+			assert.Contains(t, got, "ssl_key_file = '/tls-certs/tls.key'")
+		})
+	}
+
+	t.Run("the TLS directives are added once", func(t *testing.T) {
+		quay := newQuay(true, true, nil)
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-postgres-conf-sample"},
+			Data:       map[string]string{key: baseSample},
+		}
+		for range 2 {
+			_, err := Process(quay, quaycontext.NewQuayRegistryContext(), cm, false)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, 1, strings.Count(cm.Data[key], "ssl = on"))
+	})
+
+	t.Run("other ConfigMaps are untouched", func(t *testing.T) {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-something-else"},
+			Data:       map[string]string{key: baseSample},
+		}
+		_, err := Process(newQuay(true, true, nil), quaycontext.NewQuayRegistryContext(), cm, false)
+		require.NoError(t, err)
+		assert.Equal(t, baseSample, cm.Data[key])
+	})
 }

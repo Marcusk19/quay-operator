@@ -901,6 +901,29 @@ func KustomizationFor(
 	}, nil
 }
 
+// dbURIHasChanged tells whether the DB_URI rendered for this reconcile differs from the one persisted by the
+// previous reconcile. The operator owns the TLS parameters of a managed database's URI, so those are not part
+// of the comparison: adding them to a plaintext URI from the config bundle is not a database change and must
+// not send every reconcile through the upgrade overlay.
+func dbURIHasChanged(quay *v1.QuayRegistry, persisted, rendered string) bool {
+	if !v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) {
+		return persisted != rendered
+	}
+	return withoutTLSParams(persisted) != withoutTLSParams(rendered)
+}
+
+func withoutTLSParams(dbURI string) string {
+	u, err := url.Parse(dbURI)
+	if err != nil {
+		return dbURI
+	}
+	q := u.Query()
+	q.Del("sslmode")
+	q.Del("sslrootcert")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // Inflate takes a `QuayRegistry` object and returns a set of Kubernetes objects representing a
 // Quay deployment.
 func Inflate(
@@ -955,8 +978,12 @@ func Inflate(
 	parsedUserConfig["SECRET_KEY"] = ctx.SecretKey
 
 	var dbCfgHasChanged bool
+	// explicitDBURI holds the DB_URI of the config bundle and persistedDBURI the one stored by the
+	// previous reconcile. The operator rewrites the URI of a managed database further down (service
+	// CA host, TLS parameters), so the two can only be compared once that has been done.
+	var explicitDBURI, persistedDBURI string
 	if dbURI, ok := parsedUserConfig["DB_URI"].(string); ok && len(dbURI) > 0 {
-		dbCfgHasChanged = parsedUserConfig["DB_URI"] != ctx.DbUri
+		explicitDBURI, persistedDBURI = dbURI, ctx.DbUri
 		ctx.DbUri = dbURI
 	} else if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) && len(ctx.DbUri) == 0 {
 		dbCfgHasChanged = true
@@ -1017,6 +1044,10 @@ func Inflate(
 			ctx.DbUri = u.String()
 			parsedUserConfig["DB_URI"] = ctx.DbUri
 		}
+	}
+
+	if explicitDBURI != "" {
+		dbCfgHasChanged = dbURIHasChanged(quay, persistedDBURI, ctx.DbUri)
 	}
 
 	for field, value := range BaseQuayConfig() {
