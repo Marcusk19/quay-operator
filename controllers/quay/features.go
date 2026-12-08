@@ -98,11 +98,9 @@ func (r *QuayRegistryReconciler) checkDeprecatedManagedKeys(
 		qctx.ClairDbName = string(secret.Data[clairDbName])
 		qctx.PostgresTLSCA = string(secret.Data[postgresTLSCA])
 		qctx.PostgresTLSCAKey = string(secret.Data[postgresTLSCAKey])
-		qctx.PostgresTLSCAKey = string(secret.Data[postgresTLSCAKey])
 		qctx.PostgresTLSCert = string(secret.Data[postgresTLSCert])
 		qctx.PostgresTLSKey = string(secret.Data[postgresTLSKey])
 		qctx.ClairPostgresTLSCA = string(secret.Data[clairPostgresTLSCA])
-		qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
 		qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
 		qctx.ClairPostgresTLSCert = string(secret.Data[clairPostgresTLSCert])
 		qctx.ClairPostgresTLSKey = string(secret.Data[clairPostgresTLSKey])
@@ -857,22 +855,25 @@ func (r *QuayRegistryReconciler) checkPostgresTLSSecrets(
 	ctx context.Context, qctx *quaycontext.QuayRegistryContext, quay *v1.QuayRegistry,
 ) error {
 	checks := []struct {
-		kind   v1.ComponentKind
-		setCA  func(string)
-		setCrt func(string)
-		setKey func(string)
+		kind     v1.ComponentKind
+		setCA    func(string)
+		setCAKey func(string)
+		setCrt   func(string)
+		setKey   func(string)
 	}{
 		{
-			kind:   v1.ComponentPostgres,
-			setCA:  func(s string) { qctx.PostgresTLSCA = s },
-			setCrt: func(s string) { qctx.PostgresTLSCert = s },
-			setKey: func(s string) { qctx.PostgresTLSKey = s },
+			kind:     v1.ComponentPostgres,
+			setCA:    func(s string) { qctx.PostgresTLSCA = s },
+			setCAKey: func(s string) { qctx.PostgresTLSCAKey = s },
+			setCrt:   func(s string) { qctx.PostgresTLSCert = s },
+			setKey:   func(s string) { qctx.PostgresTLSKey = s },
 		},
 		{
-			kind:   v1.ComponentClairPostgres,
-			setCA:  func(s string) { qctx.ClairPostgresTLSCA = s },
-			setCrt: func(s string) { qctx.ClairPostgresTLSCert = s },
-			setKey: func(s string) { qctx.ClairPostgresTLSKey = s },
+			kind:     v1.ComponentClairPostgres,
+			setCA:    func(s string) { qctx.ClairPostgresTLSCA = s },
+			setCAKey: func(s string) { qctx.ClairPostgresTLSCAKey = s },
+			setCrt:   func(s string) { qctx.ClairPostgresTLSCert = s },
+			setKey:   func(s string) { qctx.ClairPostgresTLSKey = s },
 		},
 	}
 
@@ -932,6 +933,10 @@ func (r *QuayRegistryReconciler) checkPostgresTLSSecrets(
 		}
 
 		c.setCA(string(ca))
+		// The user owns these certificates. A CA key the operator kept earlier belongs
+		// to the CA it replaced, so drop it: if the user returns to managed TLS the
+		// operator rotates to a CA it holds the key for.
+		c.setCAKey("")
 		c.setCrt(string(crt))
 		c.setKey(string(key))
 	}

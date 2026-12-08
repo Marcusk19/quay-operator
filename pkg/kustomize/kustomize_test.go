@@ -1789,6 +1789,61 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Equal(t, ctx.PostgresTLSCert, string(managedKeys.Data["POSTGRES_TLS_CERT"]))
 	})
 
+	t.Run("never generates or renews certificates the user supplies through a secretRef", func(t *testing.T) {
+		// A user leaf one day from expiry, and a managed CA key that cannot sign for the user CA.
+		user, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now().AddDate(-1, 0, 1))
+		require.NoError(t, err)
+		stale, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now())
+		require.NoError(t, err)
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+			PostgresTLSCA:            user.CACert,
+			PostgresTLSCAKey:         stale.CAKey,
+			PostgresTLSCert:          user.ServerCert,
+			PostgresTLSKey:           user.ServerKey,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{
+				Enabled: true, SecretRef: &corev1.LocalObjectReference{Name: "user-pg-tls"},
+			}}},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		_, err = Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+
+		assert.Equal(t, user.CACert, ctx.PostgresTLSCA)
+		assert.Equal(t, user.ServerCert, ctx.PostgresTLSCert)
+		assert.Equal(t, user.ServerKey, ctx.PostgresTLSKey)
+	})
+
+	t.Run("rotates managed certificates when the stored CA key does not match the stored CA", func(t *testing.T) {
+		// the shape left after a secretRef overwrote the CA but not the CA key
+		material, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now().AddDate(0, -11, -10))
+		require.NoError(t, err)
+		other, err := generatePostgresTLSCerts("test-quay-database", "test-ns", time.Now())
+		require.NoError(t, err)
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+			PostgresTLSCA:            material.CACert,
+			PostgresTLSCAKey:         other.CAKey,
+			PostgresTLSCert:          material.ServerCert,
+			PostgresTLSKey:           material.ServerKey,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		_, err = Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err, "a mismatched CA key must self-heal, not fail every reconcile")
+		assert.NotEqual(t, material.CACert, ctx.PostgresTLSCA)
+	})
+
 	t.Run("renews a clairpostgres leaf near expiry and keeps the CA", func(t *testing.T) {
 		material, err := generatePostgresTLSCerts("test-clair-postgres", "test-ns", time.Now().AddDate(0, -11, -10))
 		require.NoError(t, err)

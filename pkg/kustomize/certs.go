@@ -38,10 +38,16 @@ type postgresTLSMaterial struct {
 // ensurePostgresTLSCerts returns the stored certificates when they are still good
 // and reissues what is needed when they are not:
 //   - nothing stored or unparseable: new CA and server certificate;
-//   - CA unable to cover a fresh server certificate: new CA and server certificate;
-//   - server certificate inside the renewal window (or expired): new server
-//     certificate under the stored CA, or a new CA too when its key was never
-//     stored (secrets written by earlier operator versions).
+//   - CA unable to cover a fresh server certificate, or valid for longer than the
+//     CA lifetime generated today (certificates from older operator versions are
+//     valid for 10 years): new CA and server certificate;
+//   - server certificate inside the renewal window, expired, or valid for longer
+//     than the server lifetime generated today: new server certificate under the
+//     stored CA. When the stored CA key is missing (secrets written by earlier
+//     operator versions) or does not belong to the stored CA, nothing is signed
+//     with it and the CA is rotated too.
+//
+// A reissued certificate is within policy, so each rule fires once.
 func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMaterial, now time.Time) (postgresTLSMaterial, error) {
 	caCert, err := parseCertPEM(current.CACert)
 	if err != nil {
@@ -55,17 +61,19 @@ func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMa
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
 
-	// The CA must outlive a server certificate issued now plus the renewal window.
-	if now.AddDate(serverValidityYears, 0, 0).Add(certRenewBefore).After(caCert.NotAfter) {
+	// The CA must outlive a server certificate issued now plus the renewal window,
+	// and must not be valid for longer than a CA generated now.
+	if now.AddDate(serverValidityYears, 0, 0).Add(certRenewBefore).After(caCert.NotAfter) ||
+		exceedsValidity(caCert, caValidityYears) {
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
 
-	if now.Add(certRenewBefore).Before(serverCert.NotAfter) {
+	if now.Add(certRenewBefore).Before(serverCert.NotAfter) && !exceedsValidity(serverCert, serverValidityYears) {
 		return current, nil
 	}
 
 	caKey, err := parseECKeyPEM(current.CAKey)
-	if err != nil {
+	if err != nil || !caKey.PublicKey.Equal(caCert.PublicKey) {
 		return generatePostgresTLSCerts(serviceName, namespace, now)
 	}
 	serverDER, serverKeyPEM, err := issueServerCert(serviceName, namespace, caCert, caKey, now)
@@ -79,6 +87,13 @@ func ensurePostgresTLSCerts(serviceName, namespace string, current postgresTLSMa
 	current.ServerCert = serverCertPEM
 	current.ServerKey = serverKeyPEM
 	return current, nil
+}
+
+// exceedsValidity reports whether cert is valid for longer than a certificate the
+// operator generates with the given lifetime in years. Generated certificates
+// start an hour in the past; a minute of slack absorbs second truncation.
+func exceedsValidity(cert *x509.Certificate, years int) bool {
+	return cert.NotAfter.After(cert.NotBefore.Add(time.Hour).AddDate(years, 0, 0).Add(time.Minute))
 }
 
 // generatePostgresTLSCerts generates a self-signed CA and server certificate for
