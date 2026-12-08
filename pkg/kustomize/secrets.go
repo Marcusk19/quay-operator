@@ -447,7 +447,7 @@ func clairConfigFor(log logr.Logger, qctx *quaycontext.QuayRegistryContext, quay
 
 	sslmode := "disable"
 	sslrootcert := ""
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
 		sslmode = "verify-full"
 		root := qctx.ClairPostgresSSLRootCert
 		if root == "" {

@@ -1141,3 +1141,72 @@ func TestReadOnlyFieldsAndConditionPreserved(t *testing.T) {
 	assert.NotNil(t, GetCondition(copy.Status.Conditions, ConditionTypeReadOnly))
 	assert.Nil(t, GetCondition(copy.Status.Conditions, ConditionType("OldCondition")))
 }
+
+func TestGetEffectiveTLSOverrideForComponent(t *testing.T) {
+	secretRef := &corev1.LocalObjectReference{Name: "my-certs"}
+	tests := []struct {
+		name     string
+		comps    []Component
+		kind     ComponentKind
+		expected *TLSOverride
+	}{
+		{
+			name:     "managed postgres without override defaults to enabled",
+			comps:    []Component{{Kind: "postgres", Managed: true}},
+			kind:     ComponentPostgres,
+			expected: &TLSOverride{Enabled: true},
+		},
+		{
+			name:     "managed postgres with overrides but no tls defaults to enabled",
+			comps:    []Component{{Kind: "postgres", Managed: true, Overrides: &Override{}}},
+			kind:     ComponentPostgres,
+			expected: &TLSOverride{Enabled: true},
+		},
+		{
+			name:     "managed clairpostgres without override defaults to enabled",
+			comps:    []Component{{Kind: "clairpostgres", Managed: true}},
+			kind:     ComponentClairPostgres,
+			expected: &TLSOverride{Enabled: true},
+		},
+		{
+			name: "explicit enabled false opts out",
+			comps: []Component{
+				{Kind: "postgres", Managed: true, Overrides: &Override{TLS: &TLSOverride{Enabled: false}}},
+			},
+			kind:     ComponentPostgres,
+			expected: &TLSOverride{Enabled: false},
+		},
+		{
+			name: "secretRef is preserved",
+			comps: []Component{
+				{Kind: "clairpostgres", Managed: true, Overrides: &Override{TLS: &TLSOverride{Enabled: true, SecretRef: secretRef}}},
+			},
+			kind:     ComponentClairPostgres,
+			expected: &TLSOverride{Enabled: true, SecretRef: secretRef},
+		},
+		{
+			name:     "unmanaged postgres has no TLS override",
+			comps:    []Component{{Kind: "postgres", Managed: false}},
+			kind:     ComponentPostgres,
+			expected: nil,
+		},
+		{
+			name:     "component missing from the spec has no TLS override",
+			comps:    []Component{{Kind: "redis", Managed: true}},
+			kind:     ComponentPostgres,
+			expected: nil,
+		},
+		{
+			name:     "components without TLS support have no TLS override",
+			comps:    []Component{{Kind: "redis", Managed: true}},
+			kind:     ComponentRedis,
+			expected: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			quay := &QuayRegistry{Spec: QuayRegistrySpec{Components: tt.comps}}
+			assert.Equal(t, tt.expected, GetEffectiveTLSOverrideForComponent(quay, tt.kind))
+		})
+	}
+}

@@ -945,10 +945,42 @@ func TestResolvePostgresTLSSource(t *testing.T) {
 			expectPostgresSSLRoot:      "/run/secrets/postgresql/ca.crt",
 		},
 		{
-			name:           "TLS not enabled sets no service CA or sslrootcert",
+			name:           "OpenShift + no override uses service CA by default",
 			supportsRoutes: true,
 			components: []v1.Component{
 				{Kind: "postgres", Managed: true},
+				{Kind: "clairpostgres", Managed: true},
+			},
+			expectPostgresUseServiceCA: true,
+			expectClairUseServiceCA:    true,
+			expectPostgresSSLRoot:      "/conf/stack/extra_ca_certs/service-ca.crt",
+			expectClairSSLRoot:         "/var/run/certs/service-ca.crt",
+		},
+		{
+			name:           "non-OpenShift + no override uses the self-signed CA by default",
+			supportsRoutes: false,
+			components: []v1.Component{
+				{Kind: "postgres", Managed: true},
+				{Kind: "clairpostgres", Managed: true},
+			},
+			expectPostgresSSLRoot: "/run/secrets/postgresql/ca.crt",
+			expectClairSSLRoot:    "/clair-db-tls/ca.crt",
+		},
+		{
+			name:           "TLS explicitly disabled sets no service CA or sslrootcert",
+			supportsRoutes: true,
+			components: []v1.Component{
+				{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
+				{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
+			},
+			expectPostgresUseServiceCA: false,
+			expectPostgresSSLRoot:      "",
+		},
+		{
+			name:           "unmanaged postgres sets no service CA or sslrootcert",
+			supportsRoutes: true,
+			components: []v1.Component{
+				{Kind: "postgres", Managed: false},
 			},
 			expectPostgresUseServiceCA: false,
 			expectPostgresSSLRoot:      "",

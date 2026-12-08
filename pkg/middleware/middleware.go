@@ -583,7 +583,7 @@ const (
 )
 
 func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.ComponentKind, qctx *quaycontext.QuayRegistryContext) {
-	override := v1.GetTLSOverrideForComponent(quay, kind)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, kind)
 	if override == nil || !override.Enabled {
 		applyPostgresTLSCleanup(dep)
 		return
@@ -695,7 +695,7 @@ const (
 )
 
 func applyClairDBTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, qctx *quaycontext.QuayRegistryContext) {
-	override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres)
 	if override == nil || !override.Enabled {
 		return
 	}
@@ -751,7 +751,7 @@ func applyPostgresConfSampleTLS(quay *v1.QuayRegistry, cm *corev1.ConfigMap, _ s
 		return
 	}
 
-	override := v1.GetTLSOverrideForComponent(quay, kind)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, kind)
 	if override == nil || !override.Enabled {
 		return
 	}

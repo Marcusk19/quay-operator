@@ -1006,12 +1006,42 @@ func TestApplyPostgresTLS(t *testing.T) {
 		assert.True(t, tlsMountFound, "expected postgres-tls-certs mount on main container")
 	})
 
-	t.Run("cleanup init container when TLS not enabled", func(t *testing.T) {
+	t.Run("injects init container and volume by default without an override", func(t *testing.T) {
 		quay := &v1.QuayRegistry{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
 			Spec: v1.QuayRegistrySpec{
 				Components: []v1.Component{
 					{Kind: "postgres", Managed: true},
+					{Kind: "clairpostgres", Managed: true},
+				},
+			},
+		}
+		for kind, secret := range map[v1.ComponentKind]string{
+			v1.ComponentPostgres:      "test-postgres-tls",
+			v1.ComponentClairPostgres: "test-clairpostgres-tls",
+		} {
+			dep := makePostgresDep("test-db", string(kind))
+
+			applyPostgresTLS(quay, dep, kind, &quaycontext.QuayRegistryContext{})
+
+			assert.Len(t, dep.Spec.Template.Spec.InitContainers, 1)
+			assert.NotContains(t, dep.Spec.Template.Spec.InitContainers[0].Command[2], "sed")
+			var secretName string
+			for _, vol := range dep.Spec.Template.Spec.Volumes {
+				if vol.Name == "postgres-tls-certs" && vol.Projected != nil {
+					secretName = vol.Projected.Sources[0].Secret.Name
+				}
+			}
+			assert.Equal(t, secret, secretName, kind)
+		}
+	})
+
+	t.Run("cleanup init container when TLS is explicitly disabled", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 				},
 			},
 		}
@@ -1209,12 +1239,31 @@ func TestApplyClairDBTLS(t *testing.T) {
 		assert.True(t, foundMount, "expected clair-db-tls volume mount")
 	})
 
-	t.Run("no changes when clairpostgres TLS not enabled", func(t *testing.T) {
+	t.Run("injects volume and mount by default without an override", func(t *testing.T) {
 		quay := &v1.QuayRegistry{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
 			Spec: v1.QuayRegistrySpec{
 				Components: []v1.Component{
 					{Kind: "clairpostgres", Managed: true},
+					{Kind: "clair", Managed: true},
+				},
+			},
+		}
+		dep := makeClairDep()
+
+		applyClairDBTLS(quay, dep, &quaycontext.QuayRegistryContext{})
+
+		require.Len(t, dep.Spec.Template.Spec.Volumes, 1)
+		assert.Equal(t, "clair-db-tls", dep.Spec.Template.Spec.Volumes[0].Name)
+		require.Len(t, dep.Spec.Template.Spec.Containers[0].VolumeMounts, 1)
+	})
+
+	t.Run("no changes when clairpostgres TLS explicitly disabled", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 					{Kind: "clair", Managed: true},
 				},
 			},

@@ -605,7 +605,7 @@ func KustomizationFor(
 	}
 
 	if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) {
-		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled && override.SecretRef == nil {
+		if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.PostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed postgres TLS, skipping self-signed cert generation")
 			} else if ctx.PostgresTLSCA == "" {
@@ -623,7 +623,7 @@ func KustomizationFor(
 	}
 
 	if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentClairPostgres) {
-		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled && override.SecretRef == nil {
+		if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.ClairPostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed clairpostgres TLS, skipping self-signed cert generation")
 			} else if ctx.ClairPostgresTLSCA == "" {
@@ -706,7 +706,7 @@ func KustomizationFor(
 		},
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
 		if override.SecretRef == nil && !ctx.PostgresUseServiceCA {
 			generatedSecrets = append(generatedSecrets,
 				types.SecretArgs{
@@ -740,7 +740,7 @@ func KustomizationFor(
 		}
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
 		if override.SecretRef == nil && !ctx.ClairPostgresUseServiceCA {
 			generatedSecrets = append(generatedSecrets,
 				types.SecretArgs{
@@ -992,7 +992,7 @@ func Inflate(
 		}
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
 		u, err := url.Parse(ctx.DbUri)
 		if err != nil {
 			return nil, fmt.Errorf("parsing DB_URI for TLS: %w", err)

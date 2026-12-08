@@ -53,8 +53,19 @@ Overrides customize managed component resources.
 | `resources` | Yes | Yes | Yes | Yes | Yes | - |
 | `labels` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `annotations` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `tls` | - | - | - | Yes | Yes | - |
 
 Component `cache` does not support overrides.
+
+### Database TLS (postgres, clairpostgres)
+
+Traffic to a managed `postgres` and `clairpostgres` is encrypted by default (`sslmode=verify-full`).
+With no `tls` override the operator behaves as if `tls: {enabled: true}` were set: it generates a CA and
+server certificate (or uses the OpenShift service CA on OpenShift), serves TLS from the database and
+verifies the server certificate from Quay and Clair. Set `tls.secretRef` to bring your own certificate.
+Set `tls: {enabled: false}` to opt out and keep plain text. Unmanaged databases are never changed.
+Resolve the setting with `v1.GetEffectiveTLSOverrideForComponent`, not `GetTLSOverrideForComponent`
+(which only returns what the user wrote). Redis has no TLS yet.
 
 ### Override Examples
 

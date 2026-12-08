@@ -497,6 +497,9 @@ var quayComponents = map[string][]client.Object{
 		}(),
 	},
 	"postgres": {
+		// TLS is on by default for the managed database, so its certificate Secrets are rendered.
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-tls"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgresql-ca"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-bootstrap"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-config-secret"}},
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "quay-database"}},
@@ -565,6 +568,8 @@ var quayComponents = map[string][]client.Object{
 		&autoscaling.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "clair-app"}},
 	},
 	"clairpostgres": {
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-tls"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-ca"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-config-secret"}},
 		func() *unstructured.Unstructured {
 			obj := &unstructured.Unstructured{}
@@ -1793,13 +1798,60 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Empty(t, ctx.PostgresTLSKey)
 	})
 
-	t.Run("does not generate certs when TLS not enabled", func(t *testing.T) {
+	t.Run("generates certs by default when no TLS override is set", func(t *testing.T) {
 		ctx := quaycontext.QuayRegistryContext{
 			SupportsObjectStorage:    true,
 			ObjectStorageInitialized: true,
 		}
 		quay := newQuay([]v1.Component{
 			{Kind: "postgres", Managed: true},
+			{Kind: "clair", Managed: true},
+			{Kind: "clairpostgres", Managed: true},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		pieces, err := Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+
+		assert.NotEmpty(t, ctx.PostgresTLSCA)
+		assert.NotEmpty(t, ctx.PostgresTLSCert)
+		assert.NotEmpty(t, ctx.PostgresTLSKey)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSCA)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSCert)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSKey)
+		assert.Contains(t, ctx.DbUri, "sslmode=verify-full")
+		assert.Contains(t, ctx.DbUri, "sslrootcert=")
+
+		managedKeys := findManagedKeys(t, pieces, quay)
+		assert.Equal(t, ctx.PostgresTLSCA, string(managedKeys.Data["POSTGRES_TLS_CA"]))
+		assert.Equal(t, ctx.ClairPostgresTLSCA, string(managedKeys.Data["CLAIRPOSTGRES_TLS_CA"]))
+
+		var names []string
+		for _, obj := range pieces {
+			if secret, ok := obj.(*corev1.Secret); ok {
+				names = append(names, secret.GetName())
+			}
+		}
+		for _, want := range []string{"postgres-tls", "postgresql-ca", "clairpostgres-tls", "clairpostgres-ca"} {
+			found := false
+			for _, name := range names {
+				if strings.HasSuffix(name, want) {
+					found = true
+				}
+			}
+			assert.True(t, found, "expected a %s Secret in Inflate output, got %v", want, names)
+		}
+	})
+
+	t.Run("does not generate certs when TLS is explicitly disabled", func(t *testing.T) {
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
+			{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 			{Kind: "redis", Managed: true},
 			{Kind: "objectstorage", Managed: true},
 		})
@@ -1810,7 +1862,34 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Empty(t, ctx.PostgresTLSCA)
 		assert.Empty(t, ctx.PostgresTLSCert)
 		assert.Empty(t, ctx.PostgresTLSKey)
+		assert.Empty(t, ctx.ClairPostgresTLSCA)
 		assert.NotContains(t, ctx.DbUri, "sslmode")
+	})
+
+	t.Run("does not touch DB_URI or generate certs for unmanaged postgres", func(t *testing.T) {
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: false},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+		bundle := &corev1.Secret{
+			Data: map[string][]byte{
+				"config.yaml": encode(map[string]interface{}{
+					"SERVER_HOSTNAME": "quay.io",
+					"DB_URI":          "postgresql://user:pass@external-db:5432/quay",
+				}),
+			},
+		}
+
+		_, err := Inflate(&ctx, quay, bundle, log, true)
+		require.NoError(t, err)
+
+		assert.Empty(t, ctx.PostgresTLSCA)
+		assert.Equal(t, "postgresql://user:pass@external-db:5432/quay", ctx.DbUri)
 	})
 
 	t.Run("preserves existing certs on re-run (idempotent)", func(t *testing.T) {

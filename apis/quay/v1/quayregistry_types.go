@@ -983,6 +983,24 @@ func GetTLSOverrideForComponent(quay *QuayRegistry, kind ComponentKind) *TLSOver
 	return nil
 }
 
+// GetEffectiveTLSOverrideForComponent returns the TLS override that applies to a
+// component. A managed database component (postgres, clairpostgres) uses TLS by
+// default: when the user sets no `tls` override, the result is an enabled override with
+// no secretRef, so the operator generates and uses its own certificates. Setting
+// `tls: {enabled: false}` opts out and is returned as is. Components that are unmanaged
+// or do not support the override return whatever the user set (normally nil).
+func GetEffectiveTLSOverrideForComponent(quay *QuayRegistry, kind ComponentKind) *TLSOverride {
+	if override := GetTLSOverrideForComponent(quay, kind); override != nil {
+		return override
+	}
+	for _, supported := range supportsTLSOverride {
+		if supported == kind && ComponentIsManaged(quay.Spec.Components, kind) {
+			return &TLSOverride{Enabled: true}
+		}
+	}
+	return nil
+}
+
 // GetAffinityForComponent returns affinity overrides for the provided component
 // if they are present, nil otherwise
 func GetAffinityForComponent(quay *QuayRegistry, kind ComponentKind) (affinity *corev1.Affinity) {

@@ -731,7 +731,7 @@ func resolvePostgresTLSSource(qctx *quaycontext.QuayRegistryContext, quay *v1.Qu
 	}
 
 	for _, c := range checks {
-		override := v1.GetTLSOverrideForComponent(quay, c.kind)
+		override := v1.GetEffectiveTLSOverrideForComponent(quay, c.kind)
 		if override == nil || !override.Enabled {
 			c.setUseCA(false)
 			c.setSSLRoot("")
@@ -869,7 +869,7 @@ func (r *QuayRegistryReconciler) checkPostgresTLSSecrets(
 	}
 
 	for _, c := range checks {
-		override := v1.GetTLSOverrideForComponent(quay, c.kind)
+		override := v1.GetEffectiveTLSOverrideForComponent(quay, c.kind)
 		if override == nil || !override.Enabled || override.SecretRef == nil {
 			continue
 		}
