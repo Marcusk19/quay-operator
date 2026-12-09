@@ -840,6 +840,81 @@ var _ = Describe("Reconciling a QuayRegistry", func() {
 			Expect(v1.ComponentsMatch(updatedQuayRegistry.Spec.Components, expectedQuay.Spec.Components))
 		})
 	})
+
+	// Reconcile must call checkPostgresTLSClients before it inflates: without that call a fresh install never
+	// gets TLS clients, and an upgraded install would point Quay at a database that does not serve TLS yet.
+	managedKeysData := func() map[string][]byte {
+		var secrets corev1.SecretList
+		Expect(k8sClient.List(context.Background(), &secrets, client.InNamespace(namespace))).To(Succeed())
+		for i := range secrets.Items {
+			if v1.IsManagedKeysSecretFor(quayRegistry, &secrets.Items[i]) {
+				return secrets.Items[i].Data
+			}
+		}
+		Fail("managed keys Secret not found")
+		return nil
+	}
+
+	When("it is a fresh install with a managed database", func() {
+		BeforeEach(func() {
+			quayRegistry = newQuayRegistry("test-registry", namespace)
+			configBundle = newConfigBundle("quay-config-secret-abc123", namespace, true)
+			quayRegistry.Spec.ConfigBundleSecret = configBundle.GetName()
+			quayRegistryName = types.NamespacedName{Name: quayRegistry.Name, Namespace: quayRegistry.Namespace}
+
+			Expect(k8sClient.Create(context.Background(), &configBundle)).Should(Succeed())
+			Expect(k8sClient.Create(context.Background(), quayRegistry)).Should(Succeed())
+
+			result, err = controller.Reconcile(context.Background(), reconcile.Request{NamespacedName: quayRegistryName})
+		})
+
+		It("connects Quay to the database with TLS from the first reconcile", func() {
+			Expect(err).NotTo(HaveOccurred())
+
+			keys := managedKeysData()
+			Expect(string(keys["POSTGRES_TLS_CLIENTS"])).To(Equal("true"))
+			Expect(string(keys["DB_URI"])).To(ContainSubstring("sslmode=verify-full"))
+		})
+	})
+
+	When("an existing install has a managed database that does not serve TLS yet", func() {
+		BeforeEach(func() {
+			quayRegistry = newQuayRegistry("test-registry", namespace)
+			configBundle = newConfigBundle("quay-config-secret-abc123", namespace, true)
+			quayRegistry.Spec.ConfigBundleSecret = configBundle.GetName()
+			quayRegistryName = types.NamespacedName{Name: quayRegistry.Name, Namespace: quayRegistry.Namespace}
+
+			labels := map[string]string{"app": "legacy-database"}
+			legacyDatabase := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: quayRegistry.GetName() + "-quay-database", Namespace: namespace},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: labels},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres", Image: "postgres"}}},
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(context.Background(), &configBundle)).Should(Succeed())
+			Expect(k8sClient.Create(context.Background(), quayRegistry)).Should(Succeed())
+			Expect(k8sClient.Create(context.Background(), legacyDatabase)).Should(Succeed())
+			legacyDatabase.Status = appsv1.DeploymentStatus{
+				ObservedGeneration: legacyDatabase.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1,
+			}
+			Expect(k8sClient.Status().Update(context.Background(), legacyDatabase)).To(Succeed())
+
+			result, err = controller.Reconcile(context.Background(), reconcile.Request{NamespacedName: quayRegistryName})
+		})
+
+		It("keeps Quay on a plain connection until the database has rolled out with TLS", func() {
+			Expect(err).NotTo(HaveOccurred())
+
+			keys := managedKeysData()
+			Expect(keys["POSTGRES_TLS_CLIENTS"]).To(BeEmpty())
+			Expect(string(keys["DB_URI"])).NotTo(ContainSubstring("sslmode"))
+		})
+	})
 })
 
 func quayWithUnmanagedComponents(unmanaged ...v1.ComponentKind) v1.QuayRegistry {
