@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"testing"
 
 	route "github.com/openshift/api/route/v1"
@@ -1044,12 +1045,42 @@ func TestApplyPostgresTLS(t *testing.T) {
 		assert.True(t, tlsMountFound, "expected postgres-tls-certs mount on main container")
 	})
 
-	t.Run("cleanup init container when TLS not enabled", func(t *testing.T) {
+	t.Run("injects init container and volume by default without an override", func(t *testing.T) {
 		quay := &v1.QuayRegistry{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
 			Spec: v1.QuayRegistrySpec{
 				Components: []v1.Component{
 					{Kind: "postgres", Managed: true},
+					{Kind: "clairpostgres", Managed: true},
+				},
+			},
+		}
+		for kind, secret := range map[v1.ComponentKind]string{
+			v1.ComponentPostgres:      "test-postgres-tls",
+			v1.ComponentClairPostgres: "test-clairpostgres-tls",
+		} {
+			dep := makePostgresDep("test-db", string(kind))
+
+			applyPostgresTLS(quay, dep, kind, &quaycontext.QuayRegistryContext{})
+
+			assert.Len(t, dep.Spec.Template.Spec.InitContainers, 1)
+			assert.NotContains(t, dep.Spec.Template.Spec.InitContainers[0].Command[2], "sed")
+			var secretName string
+			for _, vol := range dep.Spec.Template.Spec.Volumes {
+				if vol.Name == "postgres-tls-certs" && vol.Projected != nil {
+					secretName = vol.Projected.Sources[0].Secret.Name
+				}
+			}
+			assert.Equal(t, secret, secretName, kind)
+		}
+	})
+
+	t.Run("cleanup init container when TLS is explicitly disabled", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 				},
 			},
 		}
@@ -1247,12 +1278,31 @@ func TestApplyClairDBTLS(t *testing.T) {
 		assert.True(t, foundMount, "expected clair-db-tls volume mount")
 	})
 
-	t.Run("no changes when clairpostgres TLS not enabled", func(t *testing.T) {
+	t.Run("injects volume and mount by default without an override", func(t *testing.T) {
 		quay := &v1.QuayRegistry{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
 			Spec: v1.QuayRegistrySpec{
 				Components: []v1.Component{
 					{Kind: "clairpostgres", Managed: true},
+					{Kind: "clair", Managed: true},
+				},
+			},
+		}
+		dep := makeClairDep()
+
+		applyClairDBTLS(quay, dep, &quaycontext.QuayRegistryContext{})
+
+		require.Len(t, dep.Spec.Template.Spec.Volumes, 1)
+		assert.Equal(t, "clair-db-tls", dep.Spec.Template.Spec.Volumes[0].Name)
+		require.Len(t, dep.Spec.Template.Spec.Containers[0].VolumeMounts, 1)
+	})
+
+	t.Run("no changes when clairpostgres TLS explicitly disabled", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 					{Kind: "clair", Managed: true},
 				},
 			},
@@ -1756,4 +1806,113 @@ func findVolumeMountByName(deployment *appsv1.Deployment, containerName, name st
 		}
 	}
 	return nil
+}
+
+func TestApplyPostgresConfSampleTLS(t *testing.T) {
+	const (
+		key        = "postgresql.conf.sample"
+		baseSample = "max_connections = 100\n"
+	)
+
+	newQuay := func(postgresManaged, clairManaged bool, tls *v1.TLSOverride) *v1.QuayRegistry {
+		var overrides *v1.Override
+		if tls != nil {
+			overrides = &v1.Override{TLS: tls}
+		}
+		return &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: postgresManaged, Overrides: overrides},
+					{Kind: "clairpostgres", Managed: clairManaged, Overrides: overrides},
+				},
+			},
+		}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		cmName  string
+		quay    *v1.QuayRegistry
+		wantTLS bool
+	}{
+		{name: "quay default", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, nil), wantTLS: true},
+		{name: "quay explicit enabled", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: true}), wantTLS: true},
+		{name: "quay opt-out", cmName: "test-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: false})},
+		{name: "quay unmanaged", cmName: "test-postgres-conf-sample", quay: newQuay(false, true, nil)},
+		{name: "clair default", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, nil), wantTLS: true},
+		{name: "clair explicit enabled", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: true}), wantTLS: true},
+		{name: "clair opt-out", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, true, &v1.TLSOverride{Enabled: false})},
+		{name: "clair unmanaged", cmName: "test-clair-postgres-conf-sample", quay: newQuay(true, false, nil)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.cmName},
+				Data:       map[string]string{key: baseSample},
+			}
+
+			result, err := Process(tt.quay, quaycontext.NewQuayRegistryContext(), cm, false)
+			require.NoError(t, err)
+
+			got := result.(*corev1.ConfigMap).Data[key]
+			if !tt.wantTLS {
+				assert.Equal(t, baseSample, got)
+				return
+			}
+			assert.Contains(t, got, baseSample)
+			assert.Contains(t, got, "\nssl = on\n")
+			assert.Contains(t, got, "ssl_cert_file = '/tls-certs/tls.crt'")
+			assert.Contains(t, got, "ssl_key_file = '/tls-certs/tls.key'")
+		})
+	}
+
+	t.Run("the TLS directives are added once", func(t *testing.T) {
+		quay := newQuay(true, true, nil)
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-postgres-conf-sample"},
+			Data:       map[string]string{key: baseSample},
+		}
+		for range 2 {
+			_, err := Process(quay, quaycontext.NewQuayRegistryContext(), cm, false)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, 1, strings.Count(cm.Data[key], "ssl = on"))
+	})
+
+	t.Run("other ConfigMaps are untouched", func(t *testing.T) {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-something-else"},
+			Data:       map[string]string{key: baseSample},
+		}
+		_, err := Process(newQuay(true, true, nil), quaycontext.NewQuayRegistryContext(), cm, false)
+		require.NoError(t, err)
+		assert.Equal(t, baseSample, cm.Data[key])
+	})
+}
+
+func TestPostgresDeploymentServesTLS(t *testing.T) {
+	deployment := func(withTLS bool, status appsv1.DeploymentStatus) *appsv1.Deployment {
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 3}, Status: status}
+		if withTLS {
+			dep.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: postgresTLSVolumeName}}
+		}
+		return dep
+	}
+	settled := appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+
+	for _, tt := range []struct {
+		name string
+		dep  *appsv1.Deployment
+		want bool
+	}{
+		{"TLS volume and settled rollout", deployment(true, settled), true},
+		{"no TLS volume", deployment(false, settled), false},
+		{"controller has not seen the latest spec", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}), false},
+		{"old replicas still present", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 1, AvailableReplicas: 1}), false},
+		{"no available replica", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1}), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, PostgresDeploymentServesTLS(tt.dep))
+		})
+	}
 }

@@ -606,7 +606,7 @@ func KustomizationFor(
 	}
 
 	if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) {
-		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled && override.SecretRef == nil {
+		if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.PostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed postgres TLS, skipping self-signed cert generation")
 			} else {
@@ -631,7 +631,7 @@ func KustomizationFor(
 	}
 
 	if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentClairPostgres) {
-		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled && override.SecretRef == nil {
+		if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.ClairPostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed clairpostgres TLS, skipping self-signed cert generation")
 			} else {
@@ -709,6 +709,8 @@ func KustomizationFor(
 						"CLAIRPOSTGRES_TLS_CA_KEY=" + ctx.ClairPostgresTLSCAKey,
 						"CLAIRPOSTGRES_TLS_CERT=" + ctx.ClairPostgresTLSCert,
 						"CLAIRPOSTGRES_TLS_KEY=" + ctx.ClairPostgresTLSKey,
+						"POSTGRES_TLS_CLIENTS=" + latchValue(ctx.PostgresTLSClients),
+						"CLAIR_POSTGRES_TLS_CLIENTS=" + latchValue(ctx.ClairPostgresTLSClients),
 					},
 				},
 			},
@@ -723,7 +725,7 @@ func KustomizationFor(
 		},
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
 		if override.SecretRef == nil && !ctx.PostgresUseServiceCA {
 			generatedSecrets = append(generatedSecrets,
 				types.SecretArgs{
@@ -757,7 +759,7 @@ func KustomizationFor(
 		}
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled {
 		if override.SecretRef == nil && !ctx.ClairPostgresUseServiceCA {
 			generatedSecrets = append(generatedSecrets,
 				types.SecretArgs{
@@ -918,6 +920,42 @@ func KustomizationFor(
 	}, nil
 }
 
+// dbURIHasChanged tells whether the DB_URI rendered for this reconcile differs from the one persisted by the
+// previous reconcile. The operator owns the TLS parameters of a managed database's URI, so those are not part
+// of the comparison: adding them to a plaintext URI from the config bundle is not a database change and must
+// not send every reconcile through the upgrade overlay.
+func dbURIHasChanged(quay *v1.QuayRegistry, persisted, rendered string) bool {
+	if !v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) {
+		return persisted != rendered
+	}
+	return withoutTLSParams(persisted) != withoutTLSParams(rendered)
+}
+
+// tlsClientsLatched tells whether the clients of a database may use TLS. A managed database only serves TLS once
+// its rollout is done, which the controller records in the latch; an unmanaged one is not ours to wait for.
+func tlsClientsLatched(quay *v1.QuayRegistry, kind v1.ComponentKind, latched bool) bool {
+	return latched || !v1.ComponentIsManaged(quay.Spec.Components, kind)
+}
+
+func latchValue(latched bool) string {
+	if latched {
+		return "true"
+	}
+	return ""
+}
+
+func withoutTLSParams(dbURI string) string {
+	u, err := url.Parse(dbURI)
+	if err != nil {
+		return dbURI
+	}
+	q := u.Query()
+	q.Del("sslmode")
+	q.Del("sslrootcert")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // Inflate takes a `QuayRegistry` object and returns a set of Kubernetes objects representing a
 // Quay deployment.
 func Inflate(
@@ -972,8 +1010,12 @@ func Inflate(
 	parsedUserConfig["SECRET_KEY"] = ctx.SecretKey
 
 	var dbCfgHasChanged bool
+	// explicitDBURI holds the DB_URI of the config bundle and persistedDBURI the one stored by the
+	// previous reconcile. The operator rewrites the URI of a managed database further down (service
+	// CA host, TLS parameters), so the two can only be compared once that has been done.
+	var explicitDBURI, persistedDBURI string
 	if dbURI, ok := parsedUserConfig["DB_URI"].(string); ok && len(dbURI) > 0 {
-		dbCfgHasChanged = parsedUserConfig["DB_URI"] != ctx.DbUri
+		explicitDBURI, persistedDBURI = dbURI, ctx.DbUri
 		ctx.DbUri = dbURI
 	} else if v1.ComponentIsManaged(quay.Spec.Components, v1.ComponentPostgres) && len(ctx.DbUri) == 0 {
 		dbCfgHasChanged = true
@@ -1009,7 +1051,8 @@ func Inflate(
 		}
 	}
 
-	if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled &&
+		tlsClientsLatched(quay, v1.ComponentPostgres, ctx.PostgresTLSClients) {
 		u, err := url.Parse(ctx.DbUri)
 		if err != nil {
 			return nil, fmt.Errorf("parsing DB_URI for TLS: %w", err)
@@ -1034,6 +1077,10 @@ func Inflate(
 			ctx.DbUri = u.String()
 			parsedUserConfig["DB_URI"] = ctx.DbUri
 		}
+	}
+
+	if explicitDBURI != "" {
+		dbCfgHasChanged = dbURIHasChanged(quay, persistedDBURI, ctx.DbUri)
 	}
 
 	for field, value := range BaseQuayConfig() {

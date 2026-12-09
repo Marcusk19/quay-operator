@@ -498,6 +498,9 @@ var quayComponents = map[string][]client.Object{
 		}(),
 	},
 	"postgres": {
+		// TLS is on by default for the managed database, so its certificate Secrets are rendered.
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-tls"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgresql-ca"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-bootstrap"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "postgres-config-secret"}},
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "quay-database"}},
@@ -566,6 +569,8 @@ var quayComponents = map[string][]client.Object{
 		&autoscaling.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "clair-app"}},
 	},
 	"clairpostgres": {
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-tls"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-ca"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "clairpostgres-config-secret"}},
 		func() *unstructured.Unstructured {
 			obj := &unstructured.Unstructured{}
@@ -1703,6 +1708,7 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		ctx := quaycontext.QuayRegistryContext{
 			SupportsObjectStorage:    true,
 			ObjectStorageInitialized: true,
+			PostgresTLSClients:       true,
 		}
 		quay := newQuay([]v1.Component{
 			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
@@ -1928,13 +1934,61 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Empty(t, ctx.PostgresTLSKey)
 	})
 
-	t.Run("does not generate certs when TLS not enabled", func(t *testing.T) {
+	t.Run("generates certs by default when no TLS override is set", func(t *testing.T) {
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+			PostgresTLSClients:       true,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: true},
+			{Kind: "clair", Managed: true},
+			{Kind: "clairpostgres", Managed: true},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+
+		pieces, err := Inflate(&ctx, quay, configBundle.DeepCopy(), log, true)
+		require.NoError(t, err)
+
+		assert.NotEmpty(t, ctx.PostgresTLSCA)
+		assert.NotEmpty(t, ctx.PostgresTLSCert)
+		assert.NotEmpty(t, ctx.PostgresTLSKey)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSCA)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSCert)
+		assert.NotEmpty(t, ctx.ClairPostgresTLSKey)
+		assert.Contains(t, ctx.DbUri, "sslmode=verify-full")
+		assert.Contains(t, ctx.DbUri, "sslrootcert=")
+
+		managedKeys := findManagedKeys(t, pieces, quay)
+		assert.Equal(t, ctx.PostgresTLSCA, string(managedKeys.Data["POSTGRES_TLS_CA"]))
+		assert.Equal(t, ctx.ClairPostgresTLSCA, string(managedKeys.Data["CLAIRPOSTGRES_TLS_CA"]))
+
+		var names []string
+		for _, obj := range pieces {
+			if secret, ok := obj.(*corev1.Secret); ok {
+				names = append(names, secret.GetName())
+			}
+		}
+		for _, want := range []string{"postgres-tls", "postgresql-ca", "clairpostgres-tls", "clairpostgres-ca"} {
+			found := false
+			for _, name := range names {
+				if strings.HasSuffix(name, want) {
+					found = true
+				}
+			}
+			assert.True(t, found, "expected a %s Secret in Inflate output, got %v", want, names)
+		}
+	})
+
+	t.Run("does not generate certs when TLS is explicitly disabled", func(t *testing.T) {
 		ctx := quaycontext.QuayRegistryContext{
 			SupportsObjectStorage:    true,
 			ObjectStorageInitialized: true,
 		}
 		quay := newQuay([]v1.Component{
-			{Kind: "postgres", Managed: true},
+			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
+			{Kind: "clairpostgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
 			{Kind: "redis", Managed: true},
 			{Kind: "objectstorage", Managed: true},
 		})
@@ -1945,7 +1999,34 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 		assert.Empty(t, ctx.PostgresTLSCA)
 		assert.Empty(t, ctx.PostgresTLSCert)
 		assert.Empty(t, ctx.PostgresTLSKey)
+		assert.Empty(t, ctx.ClairPostgresTLSCA)
 		assert.NotContains(t, ctx.DbUri, "sslmode")
+	})
+
+	t.Run("does not touch DB_URI or generate certs for unmanaged postgres", func(t *testing.T) {
+		ctx := quaycontext.QuayRegistryContext{
+			SupportsObjectStorage:    true,
+			ObjectStorageInitialized: true,
+		}
+		quay := newQuay([]v1.Component{
+			{Kind: "postgres", Managed: false},
+			{Kind: "redis", Managed: true},
+			{Kind: "objectstorage", Managed: true},
+		})
+		bundle := &corev1.Secret{
+			Data: map[string][]byte{
+				"config.yaml": encode(map[string]interface{}{
+					"SERVER_HOSTNAME": "quay.io",
+					"DB_URI":          "postgresql://user:pass@external-db:5432/quay",
+				}),
+			},
+		}
+
+		_, err := Inflate(&ctx, quay, bundle, log, true)
+		require.NoError(t, err)
+
+		assert.Empty(t, ctx.PostgresTLSCA)
+		assert.Equal(t, "postgresql://user:pass@external-db:5432/quay", ctx.DbUri)
 	})
 
 	t.Run("preserves existing certs on re-run (idempotent)", func(t *testing.T) {
@@ -2047,6 +2128,7 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 			SupportsRoutes:           true,
 			PostgresUseServiceCA:     true,
 			PostgresSSLRootCert:      "/conf/stack/extra_ca_certs/service-ca.crt",
+			PostgresTLSClients:       true,
 		}
 		quay := newQuay([]v1.Component{
 			{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: true}}},
@@ -2074,5 +2156,273 @@ func TestInflateTLSCertGeneration(t *testing.T) {
 
 		assert.Contains(t, ctx.DbUri, "sslmode=verify-full")
 		assert.Contains(t, ctx.DbUri, "sslrootcert=%2Fconf%2Fstack%2Fextra_ca_certs%2Fservice-ca.crt")
+	})
+}
+
+// A managed registry whose config bundle pins a plaintext DB_URI must not look "changed" on every
+// reconcile just because the operator adds TLS parameters to the URI it persists.
+func TestInflateExplicitPlaintextDBURIDoesNotRetriggerUpgrade(t *testing.T) {
+	log := testlogr.NewTestLogger(t)
+	const sourceURI = "postgresql://user:pass@test-quay-database:5432/db"
+
+	quay := &v1.QuayRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+		Spec: v1.QuayRegistrySpec{
+			Components: []v1.Component{
+				{Kind: "postgres", Managed: true},
+				{Kind: "redis", Managed: true},
+				{Kind: "objectstorage", Managed: false},
+				{Kind: "mirror", Managed: false},
+				{Kind: "horizontalpodautoscaler", Managed: false},
+			},
+		},
+		Status: v1.QuayRegistryStatus{CurrentVersion: v1.QuayVersionCurrent},
+	}
+	bundle := func() *corev1.Secret {
+		return &corev1.Secret{
+			Data: map[string][]byte{
+				"config.yaml": encode(map[string]interface{}{
+					"SERVER_HOSTNAME": "quay.io",
+					"DB_URI":          sourceURI,
+				}),
+			},
+		}
+	}
+	hasUpgradeJob := func(pieces []client.Object) bool {
+		for _, obj := range pieces {
+			if job, ok := obj.(*batchv1.Job); ok && strings.Contains(job.Name, "quay-app-upgrade") {
+				return true
+			}
+		}
+		return false
+	}
+
+	first := quaycontext.QuayRegistryContext{PostgresTLSClients: true}
+	pieces, err := Inflate(&first, quay, bundle(), log, false)
+	require.NoError(t, err)
+	assert.True(t, hasUpgradeJob(pieces), "first reconcile sees a new DB_URI and must run the upgrade job")
+	assert.Contains(t, first.DbUri, "sslmode=verify-full", "TLS is on by default for a managed postgres")
+
+	// Later reconcile: the operator reads back the URI it persisted (with TLS parameters) while the
+	// config bundle still carries the plaintext source URI.
+	second := quaycontext.QuayRegistryContext{DbUri: first.DbUri, PostgresTLSClients: true}
+	pieces, err = Inflate(&second, quay, bundle(), log, false)
+	require.NoError(t, err)
+	assert.False(t, hasUpgradeJob(pieces), "an unchanged DB_URI must not select the upgrade overlay again")
+	assert.Equal(t, first.DbUri, second.DbUri)
+
+	// A real change of the source URI still selects the upgrade overlay.
+	changed := bundle()
+	changed.Data["config.yaml"] = encode(map[string]interface{}{
+		"SERVER_HOSTNAME": "quay.io",
+		"DB_URI":          "postgresql://other:pass@test-quay-database:5432/db",
+	})
+	third := quaycontext.QuayRegistryContext{DbUri: first.DbUri, PostgresTLSClients: true}
+	pieces, err = Inflate(&third, quay, changed, log, false)
+	require.NoError(t, err)
+	assert.True(t, hasUpgradeJob(pieces), "a changed DB_URI must run the upgrade job")
+}
+
+// The Postgres major-version upgrade Jobs start Postgres from the shared conf-sample ConfigMaps. With TLS on by
+// default those samples contain `ssl = on`, so the Jobs need the certificate Secret too.
+func TestInflatePgUpgradeJobsMountTLSCerts(t *testing.T) {
+	log := testlogr.NewTestLogger(t)
+
+	newQuay := func(tls *v1.TLSOverride) *v1.QuayRegistry {
+		var overrides *v1.Override
+		if tls != nil {
+			overrides = &v1.Override{TLS: tls}
+		}
+		return &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "postgres", Managed: true, Overrides: overrides},
+					{Kind: "clair", Managed: false},
+					{Kind: "clairpostgres", Managed: true, Overrides: overrides},
+					{Kind: "redis", Managed: true},
+					{Kind: "objectstorage", Managed: false},
+					{Kind: "mirror", Managed: false},
+					{Kind: "horizontalpodautoscaler", Managed: false},
+				},
+			},
+		}
+	}
+	bundle := &corev1.Secret{
+		Data: map[string][]byte{
+			"config.yaml": encode(map[string]interface{}{"SERVER_HOSTNAME": "quay.io"}),
+		},
+	}
+	findJob := func(t *testing.T, pieces []client.Object, suffix string) *batchv1.Job {
+		t.Helper()
+		for _, obj := range pieces {
+			if job, ok := obj.(*batchv1.Job); ok && strings.HasSuffix(job.Name, suffix) {
+				return job
+			}
+		}
+		t.Fatalf("job %q not found in Inflate output", suffix)
+		return nil
+	}
+	secretVolume := func(job *batchv1.Job) (string, bool) {
+		for _, vol := range job.Spec.Template.Spec.Volumes {
+			if vol.Name != "postgres-tls-certs" {
+				continue
+			}
+			if vol.Projected == nil || len(vol.Projected.Sources) != 1 || vol.Projected.Sources[0].Secret == nil {
+				return "", false
+			}
+			return vol.Projected.Sources[0].Secret.Name, true
+		}
+		return "", false
+	}
+	mountsCerts := func(job *batchv1.Job) bool {
+		for _, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
+			if mount.Name == "postgres-tls-certs" && mount.MountPath == "/tls-certs" && mount.ReadOnly {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tt := range []struct {
+		name     string
+		tls      *v1.TLSOverride
+		wantCert bool
+	}{
+		{name: "default", tls: nil, wantCert: true},
+		{name: "explicit enabled", tls: &v1.TLSOverride{Enabled: true}, wantCert: true},
+		{name: "opt-out", tls: &v1.TLSOverride{Enabled: false}, wantCert: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := quaycontext.QuayRegistryContext{NeedsPgUpgrade: true, NeedsClairPgUpgrade: true}
+			pieces, err := Inflate(&ctx, newQuay(tt.tls), bundle.DeepCopy(), log, true)
+			require.NoError(t, err)
+
+			quayJob := findJob(t, pieces, "quay-postgres-upgrade")
+			clairJob := findJob(t, pieces, "clair-postgres-upgrade")
+
+			name, ok := secretVolume(quayJob)
+			assert.Equal(t, tt.wantCert, ok, "quay postgres upgrade job TLS volume")
+			assert.Equal(t, tt.wantCert, mountsCerts(quayJob), "quay postgres upgrade job TLS mount")
+			if tt.wantCert {
+				assert.Equal(t, "test-postgres-tls", name)
+			}
+
+			name, ok = secretVolume(clairJob)
+			assert.Equal(t, tt.wantCert, ok, "clair postgres upgrade job TLS volume")
+			assert.Equal(t, tt.wantCert, mountsCerts(clairJob), "clair postgres upgrade job TLS mount")
+			if tt.wantCert {
+				assert.Equal(t, "test-clairpostgres-tls", name)
+			}
+		})
+	}
+}
+
+// An existing install must not point Quay at a database that does not serve TLS yet. Until the controller sets the
+// latch, a managed database is reached without TLS; once it is set, with TLS, and it persists in the managed keys.
+func TestInflatePostgresTLSClientsLatch(t *testing.T) {
+	log := testlogr.NewTestLogger(t)
+	bundle := func() *corev1.Secret {
+		return &corev1.Secret{
+			Data: map[string][]byte{"config.yaml": encode(map[string]interface{}{"SERVER_HOSTNAME": "quay.io"})},
+		}
+	}
+	newQuay := func(components ...v1.Component) *v1.QuayRegistry {
+		return &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+			Spec:       v1.QuayRegistrySpec{Components: components},
+		}
+	}
+	managedKeys := func(t *testing.T, pieces []client.Object, quay *v1.QuayRegistry) *corev1.Secret {
+		t.Helper()
+		for _, obj := range pieces {
+			if s, ok := obj.(*corev1.Secret); ok && strings.Contains(s.GetName(), v1.ManagedKeysSecretNameFor(quay)) {
+				return s
+			}
+		}
+		t.Fatal("managed keys Secret not found in Inflate output")
+		return nil
+	}
+	components := []v1.Component{
+		{Kind: "postgres", Managed: true},
+		{Kind: "clairpostgres", Managed: true},
+		{Kind: "clair", Managed: true},
+		{Kind: "redis", Managed: true},
+		{Kind: "objectstorage", Managed: false},
+	}
+
+	t.Run("latch unset renders plain clients and leaves the keys empty", func(t *testing.T) {
+		quay := newQuay(components...)
+		ctx := quaycontext.QuayRegistryContext{}
+		pieces, err := Inflate(&ctx, quay, bundle(), log, true)
+		require.NoError(t, err)
+
+		assert.NotContains(t, ctx.DbUri, "sslmode")
+		keys := managedKeys(t, pieces, quay)
+		assert.NotContains(t, string(keys.Data["DB_URI"]), "sslmode")
+		assert.Empty(t, string(keys.Data["POSTGRES_TLS_CLIENTS"]))
+		assert.Empty(t, string(keys.Data["CLAIR_POSTGRES_TLS_CLIENTS"]))
+		assert.NotEmpty(t, ctx.PostgresTLSCA, "the server certificates are still generated so the databases can start with TLS")
+	})
+
+	t.Run("latch set renders TLS clients and persists the keys", func(t *testing.T) {
+		quay := newQuay(components...)
+		ctx := quaycontext.QuayRegistryContext{PostgresTLSClients: true, ClairPostgresTLSClients: true}
+		pieces, err := Inflate(&ctx, quay, bundle(), log, true)
+		require.NoError(t, err)
+
+		assert.Contains(t, ctx.DbUri, "sslmode=verify-full")
+		keys := managedKeys(t, pieces, quay)
+		assert.Equal(t, "true", string(keys.Data["POSTGRES_TLS_CLIENTS"]))
+		assert.Equal(t, "true", string(keys.Data["CLAIR_POSTGRES_TLS_CLIENTS"]))
+	})
+
+	t.Run("upgrade then rollout: plain first, TLS after, and two reconciles agree", func(t *testing.T) {
+		quay := newQuay(components...)
+		first := quaycontext.QuayRegistryContext{}
+		_, err := Inflate(&first, quay, bundle(), log, true)
+		require.NoError(t, err)
+		require.NotContains(t, first.DbUri, "sslmode")
+
+		// The database rolled out with TLS; the controller sets the latch and the next reconcile switches.
+		second := first
+		second.PostgresTLSClients = true
+		_, err = Inflate(&second, quay, bundle(), log, true)
+		require.NoError(t, err)
+		assert.Contains(t, second.DbUri, "sslmode=verify-full")
+
+		// Same state again: nothing changes.
+		third := second
+		_, err = Inflate(&third, quay, bundle(), log, true)
+		require.NoError(t, err)
+		assert.Equal(t, second.DbUri, third.DbUri)
+		assert.True(t, third.PostgresTLSClients)
+	})
+
+	t.Run("opt-out stays plain and the latch is ignored", func(t *testing.T) {
+		quay := newQuay(
+			v1.Component{Kind: "postgres", Managed: true, Overrides: &v1.Override{TLS: &v1.TLSOverride{Enabled: false}}},
+			v1.Component{Kind: "redis", Managed: true},
+			v1.Component{Kind: "objectstorage", Managed: false},
+		)
+		ctx := quaycontext.QuayRegistryContext{PostgresTLSClients: true}
+		_, err := Inflate(&ctx, quay, bundle(), log, true)
+		require.NoError(t, err)
+		assert.NotContains(t, ctx.DbUri, "sslmode")
+	})
+
+	t.Run("unmanaged postgres keeps the DB_URI of the config bundle", func(t *testing.T) {
+		const uri = "postgresql://user:pass@db.example.com:5432/quay?sslmode=require"
+		quay := newQuay(
+			v1.Component{Kind: "postgres", Managed: false},
+			v1.Component{Kind: "redis", Managed: true},
+			v1.Component{Kind: "objectstorage", Managed: false},
+		)
+		b := bundle()
+		b.Data["config.yaml"] = encode(map[string]interface{}{"SERVER_HOSTNAME": "quay.io", "DB_URI": uri})
+		ctx := quaycontext.QuayRegistryContext{}
+		_, err := Inflate(&ctx, quay, b, log, true)
+		require.NoError(t, err)
+		assert.Equal(t, uri, ctx.DbUri)
 	})
 }

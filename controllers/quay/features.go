@@ -31,6 +31,7 @@ import (
 	v1 "github.com/quay/quay-operator/apis/quay/v1"
 	quaycontext "github.com/quay/quay-operator/pkg/context"
 	"github.com/quay/quay-operator/pkg/kustomize"
+	"github.com/quay/quay-operator/pkg/middleware"
 	quaytls "github.com/quay/quay-operator/pkg/tls"
 	"github.com/quay/quay/config-tool/pkg/lib/fieldgroups/hostsettings"
 )
@@ -56,10 +57,13 @@ const (
 	postgresTLSCAKey      = "POSTGRES_TLS_CA_KEY"
 	postgresTLSCert       = "POSTGRES_TLS_CERT"
 	postgresTLSKey        = "POSTGRES_TLS_KEY"
+	postgresTLSClients    = "POSTGRES_TLS_CLIENTS"
 	clairPostgresTLSCA    = "CLAIRPOSTGRES_TLS_CA"
 	clairPostgresTLSCAKey = "CLAIRPOSTGRES_TLS_CA_KEY"
 	clairPostgresTLSCert  = "CLAIRPOSTGRES_TLS_CERT"
 	clairPostgresTLSKey   = "CLAIRPOSTGRES_TLS_KEY"
+
+	clairPostgresTLSClients = "CLAIR_POSTGRES_TLS_CLIENTS"
 )
 
 // checkDeprecatedManagedKeys populates the provided quay context with information we
@@ -146,6 +150,8 @@ func (r *QuayRegistryReconciler) checkManagedKeys(
 	qctx.ClairPostgresTLSCAKey = string(secret.Data[clairPostgresTLSCAKey])
 	qctx.ClairPostgresTLSCert = string(secret.Data[clairPostgresTLSCert])
 	qctx.ClairPostgresTLSKey = string(secret.Data[clairPostgresTLSKey])
+	qctx.PostgresTLSClients = string(secret.Data[postgresTLSClients]) == "true"
+	qctx.ClairPostgresTLSClients = string(secret.Data[clairPostgresTLSClients]) == "true"
 	return nil
 }
 
@@ -501,6 +507,45 @@ func (r *QuayRegistryReconciler) checkManagedDatabaseReady(
 	qctx.ClairDatabaseInitialized = checkDeployment(v1.ComponentClairPostgres, "clair-postgres")
 }
 
+// checkPostgresTLSClients decides, for each managed database, whether Quay or Clair may connect to it with TLS.
+// TLS is on by default, but an existing database only serves it after the operator has rolled out the new pod
+// template, so its clients stay on plain connections until then. The decision is kept in the managed keys
+// Secret: once made it holds across database restarts. A fresh install has no database Deployment yet and
+// starts with TLS. Without TLS (opt-out) or without a managed database there is nothing to wait for.
+func (r *QuayRegistryReconciler) checkPostgresTLSClients(
+	ctx context.Context, qctx *quaycontext.QuayRegistryContext, quay *v1.QuayRegistry,
+) error {
+	for _, db := range []struct {
+		kind       v1.ComponentKind
+		deployment string
+		latched    *bool
+	}{
+		{v1.ComponentPostgres, "quay-database", &qctx.PostgresTLSClients},
+		{v1.ComponentClairPostgres, "clair-postgres", &qctx.ClairPostgresTLSClients},
+	} {
+		override := v1.GetEffectiveTLSOverrideForComponent(quay, db.kind)
+		if !v1.ComponentIsManaged(quay.Spec.Components, db.kind) || override == nil || !override.Enabled {
+			*db.latched = false
+			continue
+		}
+		if *db.latched {
+			continue
+		}
+
+		var dep appsv1.Deployment
+		nsn := types.NamespacedName{Name: fmt.Sprintf("%s-%s", quay.GetName(), db.deployment), Namespace: quay.GetNamespace()}
+		if err := r.Get(ctx, nsn, &dep); err != nil {
+			if !errors.IsNotFound(err) {
+				return err
+			}
+			*db.latched = true
+			continue
+		}
+		*db.latched = middleware.PostgresDeploymentServesTLS(&dep)
+	}
+	return nil
+}
+
 // checkBuildManagerAvailable verifies if the config bundle contains an entry pointing to the
 // buildman host. If it contains then sets it properly in the provided QuayRegistryContext
 func (r *QuayRegistryReconciler) checkBuildManagerAvailable(
@@ -737,7 +782,7 @@ func resolvePostgresTLSSource(qctx *quaycontext.QuayRegistryContext, quay *v1.Qu
 	}
 
 	for _, c := range checks {
-		override := v1.GetTLSOverrideForComponent(quay, c.kind)
+		override := v1.GetEffectiveTLSOverrideForComponent(quay, c.kind)
 		if override == nil || !override.Enabled {
 			c.setUseCA(false)
 			c.setSSLRoot("")
@@ -878,7 +923,7 @@ func (r *QuayRegistryReconciler) checkPostgresTLSSecrets(
 	}
 
 	for _, c := range checks {
-		override := v1.GetTLSOverrideForComponent(quay, c.kind)
+		override := v1.GetEffectiveTLSOverrideForComponent(quay, c.kind)
 		if override == nil || !override.Enabled || override.SecretRef == nil {
 			continue
 		}

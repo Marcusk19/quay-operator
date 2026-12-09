@@ -61,12 +61,16 @@ type QuayRegistryContext struct {
 	PostgresTLSCAKey string
 	PostgresTLSCert  string
 	PostgresTLSKey   string
+	// PostgresTLSClients latches once the managed Postgres serves TLS. Until then Quay connects without it.
+	PostgresTLSClients bool
 
 	// Clair PostgreSQL TLS
 	ClairPostgresTLSCA    string
 	ClairPostgresTLSCAKey string
 	ClairPostgresTLSCert  string
 	ClairPostgresTLSKey   string
+	// ClairPostgresTLSClients latches once the managed Clair Postgres serves TLS. Until then Clair connects without it.
+	ClairPostgresTLSClients bool
 
 	// Service CA (OpenShift)
 	PostgresUseServiceCA      bool

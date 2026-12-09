@@ -322,6 +322,8 @@ func Process(quay *v1.QuayRegistry, qctx *quaycontext.QuayRegistryContext, obj c
 	}
 
 	if job, ok := obj.(*batchv1.Job); ok {
+		applyPostgresUpgradeJobTLS(quay, job, qctx)
+
 		for _, oenv := range v1.GetEnvOverrideForComponent(quay, v1.ComponentQuay) {
 			for i := range job.Spec.Template.Spec.Containers {
 				ref := &job.Spec.Template.Spec.Containers[i]
@@ -587,13 +589,11 @@ const (
 )
 
 func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.ComponentKind, qctx *quaycontext.QuayRegistryContext) {
-	override := v1.GetTLSOverrideForComponent(quay, kind)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, kind)
 	if override == nil || !override.Enabled {
 		applyPostgresTLSCleanup(dep)
 		return
 	}
-
-	tlsSecretName := postgresTLSSecretName(quay, kind, override)
 
 	tlsCA, tlsCert := qctx.PostgresTLSCA, qctx.PostgresTLSCert
 	if kind == v1.ComponentClairPostgres {
@@ -606,45 +606,7 @@ func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.Com
 		dep.Spec.Template.Annotations[postgresTLSHashAnnotation] = fmt.Sprintf("%x", sha256.Sum256([]byte(tlsCA+"\n"+tlsCert)))
 	}
 
-	if !qctx.SupportsRoutes {
-		pgGroup := int64(26)
-		if dep.Spec.Template.Spec.SecurityContext == nil {
-			dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{}
-		}
-		if dep.Spec.Template.Spec.SecurityContext.FSGroup == nil {
-			dep.Spec.Template.Spec.SecurityContext.FSGroup = &pgGroup
-		}
-	}
-
-	tlsVolumeMode := int32(0640)
-	dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes, corev1.Volume{
-		Name: postgresTLSVolumeName,
-		VolumeSource: corev1.VolumeSource{
-			Projected: &corev1.ProjectedVolumeSource{
-				DefaultMode: &tlsVolumeMode,
-				Sources: []corev1.VolumeProjection{
-					{
-						Secret: &corev1.SecretProjection{
-							LocalObjectReference: corev1.LocalObjectReference{
-								Name: tlsSecretName,
-							},
-						},
-					},
-				},
-			},
-		},
-	})
-
-	for i := range dep.Spec.Template.Spec.Containers {
-		dep.Spec.Template.Spec.Containers[i].VolumeMounts = append(
-			dep.Spec.Template.Spec.Containers[i].VolumeMounts,
-			corev1.VolumeMount{
-				Name:      postgresTLSVolumeName,
-				MountPath: tlsCertsMountPath,
-				ReadOnly:  true,
-			},
-		)
-	}
+	mountPostgresTLSCerts(&dep.Spec.Template.Spec, postgresTLSSecretName(quay, kind, override), qctx)
 
 	initContainer := corev1.Container{
 		Name:  "postgres-tls-init",
@@ -665,6 +627,90 @@ func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.Com
 	}
 
 	dep.Spec.Template.Spec.InitContainers = append(dep.Spec.Template.Spec.InitContainers, initContainer)
+}
+
+// PostgresDeploymentServesTLS tells whether a managed Postgres Deployment has the TLS volume in its pod template
+// and has finished rolling it out: the controller has seen the latest spec, every replica is updated and at
+// least one is available.
+func PostgresDeploymentServesTLS(dep *appsv1.Deployment) bool {
+	hasVolume := false
+	for _, volume := range dep.Spec.Template.Spec.Volumes {
+		if volume.Name == postgresTLSVolumeName {
+			hasVolume = true
+			break
+		}
+	}
+	status := dep.Status
+	return hasVolume &&
+		status.ObservedGeneration >= dep.Generation &&
+		status.Replicas == status.UpdatedReplicas &&
+		status.AvailableReplicas > 0
+}
+
+// mountPostgresTLSCerts adds the projected volume holding the server certificate and key to the pod spec and
+// mounts it read-only at tlsCertsMountPath in every container. The Postgres Deployments and the major-version
+// upgrade Jobs both start Postgres from a conf-sample that names these files.
+func mountPostgresTLSCerts(spec *corev1.PodSpec, tlsSecretName string, qctx *quaycontext.QuayRegistryContext) {
+	if !qctx.SupportsRoutes {
+		pgGroup := int64(26)
+		if spec.SecurityContext == nil {
+			spec.SecurityContext = &corev1.PodSecurityContext{}
+		}
+		if spec.SecurityContext.FSGroup == nil {
+			spec.SecurityContext.FSGroup = &pgGroup
+		}
+	}
+
+	tlsVolumeMode := int32(0640)
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name: postgresTLSVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				DefaultMode: &tlsVolumeMode,
+				Sources: []corev1.VolumeProjection{
+					{
+						Secret: &corev1.SecretProjection{
+							LocalObjectReference: corev1.LocalObjectReference{
+								Name: tlsSecretName,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	for i := range spec.Containers {
+		spec.Containers[i].VolumeMounts = append(
+			spec.Containers[i].VolumeMounts,
+			corev1.VolumeMount{
+				Name:      postgresTLSVolumeName,
+				MountPath: tlsCertsMountPath,
+				ReadOnly:  true,
+			},
+		)
+	}
+}
+
+// applyPostgresUpgradeJobTLS gives the Postgres major-version upgrade Jobs the certificate Secret their
+// conf-sample points at. With TLS on, the sample holds `ssl = on`, and Postgres refuses to start without the files.
+func applyPostgresUpgradeJobTLS(quay *v1.QuayRegistry, job *batchv1.Job, qctx *quaycontext.QuayRegistryContext) {
+	var kind v1.ComponentKind
+	switch {
+	case strings.HasSuffix(job.GetName(), "quay-postgres-upgrade"):
+		kind = v1.ComponentPostgres
+	case strings.HasSuffix(job.GetName(), "clair-postgres-upgrade"):
+		kind = v1.ComponentClairPostgres
+	default:
+		return
+	}
+
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, kind)
+	if override == nil || !override.Enabled {
+		return
+	}
+
+	mountPostgresTLSCerts(&job.Spec.Template.Spec, postgresTLSSecretName(quay, kind, override), qctx)
 }
 
 func applyPostgresTLSCleanup(dep *appsv1.Deployment) {
@@ -710,7 +756,7 @@ const (
 )
 
 func applyClairDBTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, qctx *quaycontext.QuayRegistryContext) {
-	override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentClairPostgres)
 	if override == nil || !override.Enabled {
 		return
 	}
@@ -766,7 +812,7 @@ func applyPostgresConfSampleTLS(quay *v1.QuayRegistry, cm *corev1.ConfigMap, _ s
 		return
 	}
 
-	override := v1.GetTLSOverrideForComponent(quay, kind)
+	override := v1.GetEffectiveTLSOverrideForComponent(quay, kind)
 	if override == nil || !override.Enabled {
 		return
 	}
