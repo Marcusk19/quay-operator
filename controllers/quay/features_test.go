@@ -902,6 +902,47 @@ func TestCheckPostgresTLSSecrets(t *testing.T) {
 	}
 }
 
+// A user secretRef replaces the CA, so the managed CA key kept in the managed keys
+// Secret no longer matches it and must not be carried into the context.
+func TestCheckPostgresTLSSecretsDropsManagedCAKey(t *testing.T) {
+	certPEM, keyPEM, err := cert.GenerateSelfSignedCertKey("test-db", nil, nil)
+	if err != nil {
+		t.Fatalf("failed to generate test certs: %v", err)
+	}
+	secret := func(name string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns"},
+			Data:       map[string][]byte{"ca.crt": certPEM, "tls.crt": certPEM, "tls.key": keyPEM},
+		}
+	}
+	ref := func(name string) *v1.Override {
+		return &v1.Override{TLS: &v1.TLSOverride{Enabled: true, SecretRef: &corev1.LocalObjectReference{Name: name}}}
+	}
+	quay := &v1.QuayRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns"},
+		Spec: v1.QuayRegistrySpec{Components: []v1.Component{
+			{Kind: "postgres", Managed: true, Overrides: ref("pg-tls")},
+			{Kind: "clairpostgres", Managed: true, Overrides: ref("clair-pg-tls")},
+		}},
+	}
+	r := newReconcilerWithClient(fake.NewClientBuilder().WithObjects(secret("pg-tls"), secret("clair-pg-tls")).Build())
+	qctx := quaycontext.NewQuayRegistryContext()
+	qctx.PostgresTLSCAKey = "managed-ca-key"
+	qctx.ClairPostgresTLSCAKey = "managed-clair-ca-key"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.checkPostgresTLSSecrets(ctx, qctx, quay); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if qctx.PostgresTLSCAKey != "" {
+		t.Errorf("PostgresTLSCAKey = %q, want it cleared", qctx.PostgresTLSCAKey)
+	}
+	if qctx.ClairPostgresTLSCAKey != "" {
+		t.Errorf("ClairPostgresTLSCAKey = %q, want it cleared", qctx.ClairPostgresTLSCAKey)
+	}
+}
+
 func TestResolvePostgresTLSSource(t *testing.T) {
 	logf.SetLogger(zap.New(zap.UseDevMode(true)))
 

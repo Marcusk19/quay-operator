@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	route "github.com/openshift/api/route/v1"
@@ -608,16 +609,23 @@ func KustomizationFor(
 		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.PostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed postgres TLS, skipping self-signed cert generation")
-			} else if ctx.PostgresTLSCA == "" {
-				log.Info("generating self-signed TLS certificates for managed postgres")
+			} else {
 				serviceName := quay.GetName() + "-quay-database"
-				ca, cert, key, err := generatePostgresTLSCerts(serviceName, quay.GetNamespace())
+				current := postgresTLSMaterial{
+					CACert: ctx.PostgresTLSCA, CAKey: ctx.PostgresTLSCAKey,
+					ServerCert: ctx.PostgresTLSCert, ServerKey: ctx.PostgresTLSKey,
+				}
+				material, err := ensurePostgresTLSCerts(serviceName, quay.GetNamespace(), current, time.Now())
 				if err != nil {
 					return nil, err
 				}
-				ctx.PostgresTLSCA = ca
-				ctx.PostgresTLSCert = cert
-				ctx.PostgresTLSKey = key
+				if material != current {
+					log.Info("generated or renewed self-signed TLS certificates for managed postgres")
+				}
+				ctx.PostgresTLSCA = material.CACert
+				ctx.PostgresTLSCAKey = material.CAKey
+				ctx.PostgresTLSCert = material.ServerCert
+				ctx.PostgresTLSKey = material.ServerKey
 			}
 		}
 	}
@@ -626,16 +634,23 @@ func KustomizationFor(
 		if override := v1.GetTLSOverrideForComponent(quay, v1.ComponentClairPostgres); override != nil && override.Enabled && override.SecretRef == nil {
 			if ctx.ClairPostgresUseServiceCA {
 				log.Info("using OpenShift service CA for managed clairpostgres TLS, skipping self-signed cert generation")
-			} else if ctx.ClairPostgresTLSCA == "" {
-				log.Info("generating self-signed TLS certificates for managed clairpostgres")
+			} else {
 				serviceName := quay.GetName() + "-clair-postgres"
-				ca, cert, key, err := generatePostgresTLSCerts(serviceName, quay.GetNamespace())
+				current := postgresTLSMaterial{
+					CACert: ctx.ClairPostgresTLSCA, CAKey: ctx.ClairPostgresTLSCAKey,
+					ServerCert: ctx.ClairPostgresTLSCert, ServerKey: ctx.ClairPostgresTLSKey,
+				}
+				material, err := ensurePostgresTLSCerts(serviceName, quay.GetNamespace(), current, time.Now())
 				if err != nil {
 					return nil, err
 				}
-				ctx.ClairPostgresTLSCA = ca
-				ctx.ClairPostgresTLSCert = cert
-				ctx.ClairPostgresTLSKey = key
+				if material != current {
+					log.Info("generated or renewed self-signed TLS certificates for managed clairpostgres")
+				}
+				ctx.ClairPostgresTLSCA = material.CACert
+				ctx.ClairPostgresTLSCAKey = material.CAKey
+				ctx.ClairPostgresTLSCert = material.ServerCert
+				ctx.ClairPostgresTLSKey = material.ServerKey
 			}
 		}
 	}
@@ -687,9 +702,11 @@ func KustomizationFor(
 						"CLAIR_DB_ROOT_PW=" + ctx.ClairDbRootPw,
 						"CLAIR_DB_NAME=" + ctx.ClairDbName,
 						"POSTGRES_TLS_CA=" + ctx.PostgresTLSCA,
+						"POSTGRES_TLS_CA_KEY=" + ctx.PostgresTLSCAKey,
 						"POSTGRES_TLS_CERT=" + ctx.PostgresTLSCert,
 						"POSTGRES_TLS_KEY=" + ctx.PostgresTLSKey,
 						"CLAIRPOSTGRES_TLS_CA=" + ctx.ClairPostgresTLSCA,
+						"CLAIRPOSTGRES_TLS_CA_KEY=" + ctx.ClairPostgresTLSCAKey,
 						"CLAIRPOSTGRES_TLS_CERT=" + ctx.ClairPostgresTLSCert,
 						"CLAIRPOSTGRES_TLS_KEY=" + ctx.ClairPostgresTLSKey,
 					},

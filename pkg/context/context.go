@@ -57,14 +57,16 @@ type QuayRegistryContext struct {
 	SecurityScannerV4PSK string
 
 	// PostgreSQL TLS
-	PostgresTLSCA   string
-	PostgresTLSCert string
-	PostgresTLSKey  string
+	PostgresTLSCA    string
+	PostgresTLSCAKey string
+	PostgresTLSCert  string
+	PostgresTLSKey   string
 
 	// Clair PostgreSQL TLS
-	ClairPostgresTLSCA   string
-	ClairPostgresTLSCert string
-	ClairPostgresTLSKey  string
+	ClairPostgresTLSCA    string
+	ClairPostgresTLSCAKey string
+	ClairPostgresTLSCert  string
+	ClairPostgresTLSKey   string
 
 	// Service CA (OpenShift)
 	PostgresUseServiceCA      bool
