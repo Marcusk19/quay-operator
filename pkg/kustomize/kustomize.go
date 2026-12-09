@@ -692,6 +692,8 @@ func KustomizationFor(
 						"CLAIRPOSTGRES_TLS_CA=" + ctx.ClairPostgresTLSCA,
 						"CLAIRPOSTGRES_TLS_CERT=" + ctx.ClairPostgresTLSCert,
 						"CLAIRPOSTGRES_TLS_KEY=" + ctx.ClairPostgresTLSKey,
+						"POSTGRES_TLS_CLIENTS=" + latchValue(ctx.PostgresTLSClients),
+						"CLAIR_POSTGRES_TLS_CLIENTS=" + latchValue(ctx.ClairPostgresTLSClients),
 					},
 				},
 			},
@@ -912,6 +914,19 @@ func dbURIHasChanged(quay *v1.QuayRegistry, persisted, rendered string) bool {
 	return withoutTLSParams(persisted) != withoutTLSParams(rendered)
 }
 
+// tlsClientsLatched tells whether the clients of a database may use TLS. A managed database only serves TLS once
+// its rollout is done, which the controller records in the latch; an unmanaged one is not ours to wait for.
+func tlsClientsLatched(quay *v1.QuayRegistry, kind v1.ComponentKind, latched bool) bool {
+	return latched || !v1.ComponentIsManaged(quay.Spec.Components, kind)
+}
+
+func latchValue(latched bool) string {
+	if latched {
+		return "true"
+	}
+	return ""
+}
+
 func withoutTLSParams(dbURI string) string {
 	u, err := url.Parse(dbURI)
 	if err != nil {
@@ -1019,7 +1034,8 @@ func Inflate(
 		}
 	}
 
-	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled {
+	if override := v1.GetEffectiveTLSOverrideForComponent(quay, v1.ComponentPostgres); override != nil && override.Enabled &&
+		tlsClientsLatched(quay, v1.ComponentPostgres, ctx.PostgresTLSClients) {
 		u, err := url.Parse(ctx.DbUri)
 		if err != nil {
 			return nil, fmt.Errorf("parsing DB_URI for TLS: %w", err)

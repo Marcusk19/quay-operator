@@ -634,6 +634,8 @@ func TestClairConfigTLSConnectionString(t *testing.T) {
 			ClairDbUser:     "clair",
 			ClairDbPassword: "pass",
 			ClairDbName:     "clair",
+
+			ClairPostgresTLSClients: true,
 		}
 
 		cfgBytes, err := clairConfigFor(logr.Discard(), qctx, quay, "quay.example.com", "dGVzdHBzaw==")
@@ -659,6 +661,8 @@ func TestClairConfigTLSConnectionString(t *testing.T) {
 			ClairDbUser:     "clair",
 			ClairDbPassword: "pass",
 			ClairDbName:     "clair",
+
+			ClairPostgresTLSClients: true,
 		}
 
 		cfgBytes, err := clairConfigFor(logr.Discard(), qctx, quay, "quay.example.com", "dGVzdHBzaw==")
@@ -668,6 +672,31 @@ func TestClairConfigTLSConnectionString(t *testing.T) {
 		assert.Contains(t, cfg, "sslmode=verify-full")
 		assert.Contains(t, cfg, "sslrootcert=/clair-db-tls/ca.crt")
 		assert.NotContains(t, cfg, "sslmode=disable")
+	})
+
+	t.Run("sslmode=disable until the managed clairpostgres serves TLS", func(t *testing.T) {
+		quay := &v1.QuayRegistry{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "ns"},
+			Spec: v1.QuayRegistrySpec{
+				Components: []v1.Component{
+					{Kind: "clairpostgres", Managed: true},
+					{Kind: "clair", Managed: true},
+				},
+			},
+		}
+		qctx := &quaycontext.QuayRegistryContext{
+			ClairDbUser:     "clair",
+			ClairDbPassword: "pass",
+			ClairDbName:     "clair",
+		}
+
+		cfgBytes, err := clairConfigFor(logr.Discard(), qctx, quay, "quay.example.com", "dGVzdHBzaw==")
+		assert.NoError(t, err)
+
+		cfg := string(cfgBytes)
+		assert.Contains(t, cfg, "sslmode=disable")
+		assert.NotContains(t, cfg, "sslmode=verify-full")
+		assert.NotContains(t, cfg, "sslrootcert")
 	})
 
 	t.Run("sslmode=disable when clairpostgres TLS explicitly disabled", func(t *testing.T) {
@@ -748,6 +777,7 @@ func TestClairConfigTLSConnectionString(t *testing.T) {
 			ClairDbName:               "clair",
 			ClairPostgresUseServiceCA: true,
 			ClairPostgresSSLRootCert:  "/var/run/certs/service-ca.crt",
+			ClairPostgresTLSClients:   true,
 		}
 
 		cfgBytes, err := clairConfigFor(logr.Discard(), qctx, quay, "quay.example.com", "dGVzdHBzaw==")

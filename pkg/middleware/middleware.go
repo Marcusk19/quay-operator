@@ -614,6 +614,24 @@ func applyPostgresTLS(quay *v1.QuayRegistry, dep *appsv1.Deployment, kind v1.Com
 	dep.Spec.Template.Spec.InitContainers = append(dep.Spec.Template.Spec.InitContainers, initContainer)
 }
 
+// PostgresDeploymentServesTLS tells whether a managed Postgres Deployment has the TLS volume in its pod template
+// and has finished rolling it out: the controller has seen the latest spec, every replica is updated and at
+// least one is available.
+func PostgresDeploymentServesTLS(dep *appsv1.Deployment) bool {
+	hasVolume := false
+	for _, volume := range dep.Spec.Template.Spec.Volumes {
+		if volume.Name == postgresTLSVolumeName {
+			hasVolume = true
+			break
+		}
+	}
+	status := dep.Status
+	return hasVolume &&
+		status.ObservedGeneration >= dep.Generation &&
+		status.Replicas == status.UpdatedReplicas &&
+		status.AvailableReplicas > 0
+}
+
 // mountPostgresTLSCerts adds the projected volume holding the server certificate and key to the pod spec and
 // mounts it read-only at tlsCertsMountPath in every container. The Postgres Deployments and the major-version
 // upgrade Jobs both start Postgres from a conf-sample that names these files.

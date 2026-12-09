@@ -1851,3 +1851,30 @@ func TestApplyPostgresConfSampleTLS(t *testing.T) {
 		assert.Equal(t, baseSample, cm.Data[key])
 	})
 }
+
+func TestPostgresDeploymentServesTLS(t *testing.T) {
+	deployment := func(withTLS bool, status appsv1.DeploymentStatus) *appsv1.Deployment {
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 3}, Status: status}
+		if withTLS {
+			dep.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: postgresTLSVolumeName}}
+		}
+		return dep
+	}
+	settled := appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+
+	for _, tt := range []struct {
+		name string
+		dep  *appsv1.Deployment
+		want bool
+	}{
+		{"TLS volume and settled rollout", deployment(true, settled), true},
+		{"no TLS volume", deployment(false, settled), false},
+		{"controller has not seen the latest spec", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}), false},
+		{"old replicas still present", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 1, AvailableReplicas: 1}), false},
+		{"no available replica", deployment(true, appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1}), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, PostgresDeploymentServesTLS(tt.dep))
+		})
+	}
+}

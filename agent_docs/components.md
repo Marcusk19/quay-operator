@@ -67,6 +67,12 @@ Set `tls: {enabled: false}` to opt out and keep plain text. Unmanaged databases 
 Resolve the setting with `v1.GetEffectiveTLSOverrideForComponent`, not `GetTLSOverrideForComponent`
 (which only returns what the user wrote). Redis has no TLS yet.
 
+On an existing install the database only serves TLS after its Deployment has rolled out with the TLS volume,
+so Quay and Clair connect without TLS until then. The keys `POSTGRES_TLS_CLIENTS` and
+`CLAIR_POSTGRES_TLS_CLIENTS` in the managed-keys Secret record that the switch has happened (set by
+`checkPostgresTLSClients`; a fresh install sets them on the first reconcile). A later database restart does not
+clear them; opting out of TLS does. Unmanaged databases ignore them.
+
 ### Override Examples
 
 ```yaml
