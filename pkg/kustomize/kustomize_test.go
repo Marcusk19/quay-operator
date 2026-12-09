@@ -1120,7 +1120,7 @@ func TestInflate(t *testing.T) {
 func TestInflateInjectsSSLECDHCurves(t *testing.T) {
 	log := testlogr.NewTestLogger(t)
 	test := inflateTests[0]
-	test.ctx.SSLECDHCurves = "X25519MLKEM768:X25519:prime256v1"
+	test.ctx.SSLECDHCurves = "?X25519MLKEM768:?X25519:prime256v1:secp384r1:secp521r1"
 
 	pieces, err := Inflate(&test.ctx, test.quayRegistry, test.configBundle, log, false)
 	require.NoError(t, err)
@@ -1130,7 +1130,7 @@ func TestInflateInjectsSSLECDHCurves(t *testing.T) {
 		if strings.Contains(objectMeta.GetName(), configSecretPrefix) {
 			configBundle := obj.(*corev1.Secret)
 			config := decode(configBundle.Data["config.yaml"]).(map[string]interface{})
-			assert.Equal(t, []interface{}{"X25519MLKEM768", "X25519", "prime256v1"}, config["SSL_ECDH_CURVES"])
+			assert.Equal(t, []interface{}{"?X25519MLKEM768", "?X25519", "prime256v1", "secp384r1", "secp521r1"}, config["SSL_ECDH_CURVES"])
 			return
 		}
 	}
