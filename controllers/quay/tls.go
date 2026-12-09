@@ -68,6 +68,13 @@ func (r *QuayRegistryReconciler) checkTLSSecurityProfile(
 	qctx.SSLCiphers = ciphers
 	qctx.SSLCiphersuites = ciphersuites
 	qctx.SSLECDHCurves = tlsECDHCurves(apiServer.Spec.TLSSecurityProfile)
+	customCurves, err := r.customTLSECDHCurves(ctx, apiServer.Spec.TLSSecurityProfile)
+	if err != nil {
+		return err
+	}
+	if customCurves != "" {
+		qctx.SSLECDHCurves = customCurves
+	}
 	return nil
 }
 
